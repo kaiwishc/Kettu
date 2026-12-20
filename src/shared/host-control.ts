@@ -212,6 +212,8 @@ export type MainToHost =
       providerKeys?: Record<string, string>
       // 为 true 表示密钥保存在仅本人可读的明文文件中（如 daemon 模式）。
       providerKeysPlainText?: boolean
+      // Plan-limit query keys by agent id and variable name; never passed to agent subprocesses.
+      vendorUsageKeys?: Record<string, Record<string, string>>
     }
   // Host-local Managed SSH Servers metadata and secret pushes (secrets go to agent-host memory only).
   | { type: 'host:ssh-vault'; vault: SshVaultSnapshot }

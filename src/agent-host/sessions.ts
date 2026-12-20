@@ -1415,6 +1415,11 @@ export interface SessionManagerDeps {
     readAntigravitySessionSnapshot?(
       target: AntigravitySessionUsageTarget,
     ): Promise<AntigravitySessionUsageSnapshot | null>
+    /** Reads cumulative Factory Droid tokens and estimated cost from disk without writing to the DB. */
+    readDroidSessionSnapshot?(target: {
+      acpSessionId: string
+      project: string
+    }): Promise<{ totals: TokenTotals; costUsd: number | null } | null>
   }
   /** Reads how long a session's prompt cache lasts from the agent's own transcript. */
   cacheTtl?: CacheTtlReader
@@ -25159,6 +25164,53 @@ export class SessionManager {
     const subagentUsageReader = this.deps.usage?.subagentTurnUsage
     const agySnapshotReader = this.deps.usage?.readAntigravitySessionSnapshot
 
+    const enrichDroidUsage = async (
+      record: SessionRecord | undefined,
+      base: SessionUsage | null,
+      estimated: SessionUsageCost | null,
+    ): Promise<{ base: SessionUsage | null; estimated: SessionUsageCost | null }> => {
+      const usageManager = this.deps.usage
+      if (
+        !record ||
+        harnessOf(record.agentId) !== 'droid' ||
+        !record.acpSessionId ||
+        !usageManager?.readDroidSessionSnapshot
+      ) {
+        return { base, estimated }
+      }
+      const agentId = record.agentId
+      let nextBase = base
+      let nextEstimated = estimated
+      const hasReported = hasReportedSessionCost(nextBase?.cost, agentId)
+      const snapshot = await usageManager
+        .readDroidSessionSnapshot({
+          acpSessionId: record.acpSessionId,
+          project: record.projectPath,
+        })
+        .catch(() => null)
+      if (!snapshot) return { base: nextBase, estimated: nextEstimated }
+      const prevTotal = nextBase?.tokens?.total ?? 0
+      const grew = snapshot.totals.total > prevTotal
+      if (!nextBase?.tokens || grew) {
+        nextBase = {
+          used: nextBase?.used ?? 0,
+          size: nextBase?.size ?? 0,
+          cost: nextBase?.cost ?? null,
+          tokens: snapshot.totals,
+          ...(nextBase?.cache ? { cache: nextBase.cache } : {}),
+          ...(nextBase?.pending ? { pending: true } : {}),
+        }
+      }
+      if (!hasReported && snapshot.costUsd !== null && (grew || !nextEstimated)) {
+        nextEstimated = {
+          amount: snapshot.costUsd,
+          currency: 'USD',
+          source: 'estimated',
+        }
+      }
+      return { base: nextBase, estimated: nextEstimated }
+    }
+
     const enrichAntigravityUsage = async (
       record: SessionRecord | undefined,
       base: SessionUsage | null,
@@ -25229,9 +25281,9 @@ export class SessionManager {
       sessionId: string,
       liveThread?: Live['thread'],
     ): Promise<{ estimated: SessionUsageCost | null; hasLegacyTurnEnd: boolean } | null> => {
-      const byKind = this.deps.threads?.byKind
-      if (!byKind) return null
-      const loaded = await byKind(sessionId, 'turn_end').catch(() => null)
+      const threads = this.deps.threads
+      if (!threads?.byKind) return null
+      const loaded = await threads.byKind(sessionId, 'turn_end').catch(() => null)
       if (!loaded) return null
       const samples: TurnCostSample[] = []
       const seenIds = new Set<string>()
@@ -25265,7 +25317,8 @@ export class SessionManager {
           const raw = live.thread.session.usage
           const waitingBackground = live.thread.session.waitingBackground === true
           if (raw && hasReportedSessionCost(raw.cost, agentId)) {
-            const enriched = await enrichAntigravityUsage(live.record, raw, null, waitingBackground)
+            const agy = await enrichAntigravityUsage(live.record, raw, null, waitingBackground)
+            const enriched = await enrichDroidUsage(live.record, agy.base, agy.estimated)
             return {
               sessionId,
               usage: resolveSessionUsageCost(enriched.base, enriched.estimated, { agentId }),
@@ -25323,12 +25376,8 @@ export class SessionManager {
             }
           }
           estimated ??= fallbackEstimated
-          const enriched = await enrichAntigravityUsage(
-            live.record,
-            raw,
-            estimated,
-            waitingBackground,
-          )
+          const agy = await enrichAntigravityUsage(live.record, raw, estimated, waitingBackground)
+          const enriched = await enrichDroidUsage(live.record, agy.base, agy.estimated)
           return {
             sessionId,
             usage: resolveSessionUsageCost(enriched.base, enriched.estimated, { agentId }),
@@ -25338,7 +25387,8 @@ export class SessionManager {
         const agentId = record?.agentId ?? null
         const storedUsage = stored[sessionId] ?? null
         if (storedUsage && hasReportedSessionCost(storedUsage.cost, agentId)) {
-          const enriched = await enrichAntigravityUsage(record, storedUsage, null, false)
+          const agy = await enrichAntigravityUsage(record, storedUsage, null, false)
+          const enriched = await enrichDroidUsage(record, agy.base, agy.estimated)
           return {
             sessionId,
             usage: resolveSessionUsageCost(enriched.base, enriched.estimated, { agentId }),
@@ -25350,7 +25400,8 @@ export class SessionManager {
           storedUsage.cost.source === 'estimated' &&
           storedUsage.cost.partial !== true
         ) {
-          const enriched = await enrichAntigravityUsage(record, storedUsage, null, false)
+          const agy = await enrichAntigravityUsage(record, storedUsage, null, false)
+          const enriched = await enrichDroidUsage(record, agy.base, agy.estimated)
           return {
             sessionId,
             usage: resolveSessionUsageCost(enriched.base, enriched.estimated, { agentId }),
@@ -25384,7 +25435,8 @@ export class SessionManager {
           }
         }
         estimated ??= fallbackEstimated
-        const enriched = await enrichAntigravityUsage(record, storedUsage, estimated, false)
+        const agy = await enrichAntigravityUsage(record, storedUsage, estimated, false)
+        const enriched = await enrichDroidUsage(record, agy.base, agy.estimated)
         return {
           sessionId,
           usage: resolveSessionUsageCost(enriched.base, enriched.estimated, { agentId }),

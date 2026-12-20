@@ -459,7 +459,12 @@ describe('host-admin-remote', () => {
       remoteDesktopSupported?: boolean
       sshVault?: SshVault | null
       marketKeys?: {
-        setAgentEnv: (agentId: string, variable: string, value: string | null) => Promise<void>
+        setAgentEnv?: (agentId: string, variable: string, value: string | null) => Promise<void>
+        setVendorUsageKey?: (
+          agentId: string,
+          variable: string,
+          value: string | null,
+        ) => Promise<void>
       }
     } = {},
   ) {
@@ -1768,6 +1773,35 @@ describe('host-admin-remote', () => {
       })
       expect(ok).toEqual({ result: undefined })
       expect(setAgentEnv).toHaveBeenCalledWith('glm', 'API_KEY', 'secret')
+    })
+
+    it('validates and forwards marketplace.setVendorUsageKey', async () => {
+      const settings = await SettingsStore.load(dir)
+      const setVendorUsageKey = vi.fn(async () => {})
+      const { admin } = createAdmin(settings, {}, { marketKeys: { setVendorUsageKey } })
+
+      for (const badParams of [
+        { agentId: 123, variable: 'FACTORY_API_KEY', value: 'x' },
+        { agentId: 'droid', variable: null, value: 'x' },
+        { agentId: 'droid', variable: 'FACTORY_API_KEY', value: 42 },
+      ]) {
+        const res = await admin.answer(CALLER_ID, 'marketplace.setVendorUsageKey', badParams)
+        expect(res).toEqual({
+          error: {
+            code: 'invalid_params',
+            message: 'The usage key request is invalid',
+          },
+        })
+      }
+      expect(setVendorUsageKey).not.toHaveBeenCalled()
+
+      const ok = await admin.answer(CALLER_ID, 'marketplace.setVendorUsageKey', {
+        agentId: 'droid',
+        variable: 'FACTORY_API_KEY',
+        value: 'fk-secret',
+      })
+      expect(ok).toEqual({ result: undefined })
+      expect(setVendorUsageKey).toHaveBeenCalledWith('droid', 'FACTORY_API_KEY', 'fk-secret')
     })
 
     it('refreshes stale awaiting_confirmation before answering updates.* RPCs from another device (#6830)', async () => {

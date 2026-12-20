@@ -2030,6 +2030,18 @@ export class MarketSkillsService {
           1,
           isManagedTarget,
         )
+      case 'droid':
+        return readSkillFolders(
+          agentId,
+          [
+            ...(config ? [path.join(config, 'skills')] : []),
+            path.join(home, '.factory', 'skills'),
+            path.join(home, '.claude', 'skills'),
+            agents,
+          ],
+          1,
+          isManagedTarget,
+        )
       case 'kiro':
       case 'trae':
         // Each reads its skills from its own folder, which KIRO_HOME or TRAE_HOME moves.

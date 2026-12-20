@@ -2041,6 +2041,10 @@
       "modelOptional": "Model (optional)",
       "envSet": "Set. Kettu keeps it and passes it only to {{name}} when it starts."
     },
+    "usageKey": {
+      "set": "Set. Used only to query plan limits; never injected into the session environment.",
+      "notSet": "Optional. Used only to query plan limits; never injected into the session environment."
+    },
     "needsSignInLine": "Needs you to sign in",
     "needsProviderLine": "Needs a model provider",
     "signInPill": "Sign in",

@@ -911,6 +911,8 @@ export interface AgentStatus {
   color?: AgentColor // an added agent's dot on its mark; absent for a harness's default agent
   // Whether Kettu handed this agent's harness an API key; null for a harness that takes none.
   apiKey: { set: boolean; providers: boolean } | null
+  /** Usage-only key used solely for plan limit queries; never injected into agent subprocesses. */
+  usageKey?: { variable: string; set: boolean }
   state: AgentState
   // From `initialize`, a binary agent's `--version`, or the `requires` program's (Pi's `pi`); for
   // Kettu's own install of a program that reports none, the release it installed.

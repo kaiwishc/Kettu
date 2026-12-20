@@ -2031,6 +2031,10 @@
       "modelOptional": "模型（可选）",
       "envSet": "已设置。Kettu 保存它，只在 {{name}} 启动时交给它。"
     },
+    "usageKey": {
+      "set": "已设置。仅用于查询套餐限额，不会注入会话环境。",
+      "notSet": "可选。仅用于查询套餐限额，不会注入会话环境。"
+    },
     "needsSignInLine": "需要你登录",
     "needsProviderLine": "未配置模型厂商",
     "signInPill": "登录",

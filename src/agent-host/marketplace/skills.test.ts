@@ -3,6 +3,7 @@ import {
   mkdtemp,
   readFile,
   readdir,
+  realpath,
   rm,
   symlink,
   truncate,
@@ -692,6 +693,41 @@ describe('内置 kettu-* Skills 随能力组与单关裁剪的落盘与 Agent �
     expect(await service.sessionOptions('pi', true)).toEqual({ skillRoots: [] })
     expect(await service.sessionOptions('claude-code', true)).toEqual({})
     expect(service.launchEnv('opencode', {})).toEqual({})
+  })
+
+  it('discovers Factory Droid own skills under ~/.factory/skills and skips Kettu-managed targets', async () => {
+    const realRoot = await realpath(root)
+    const realUserDataPath = await realpath(userDataPath)
+    const factorySkills = path.join(realRoot, '.factory', 'skills')
+    const ownDir = path.join(factorySkills, 'droid-native')
+    await mkdir(ownDir, { recursive: true })
+    await writeFile(path.join(ownDir, 'SKILL.md'), SKILL_MD('droid-native', 'Native Droid skill.'))
+
+    const managedTarget = path.join(realUserDataPath, 'marketplace', 'skills', 'kettu-managed')
+    await mkdir(managedTarget, { recursive: true })
+    await writeFile(
+      path.join(managedTarget, 'SKILL.md'),
+      SKILL_MD('kettu-managed', 'Managed by Kettu.'),
+    )
+    await symlink(managedTarget, path.join(factorySkills, 'kettu-managed'))
+
+    const log = () => {}
+    const service = new MarketSkillsService({
+      userDataPath: realUserDataPath,
+      file: skillsCatalogFile(realUserDataPath, log),
+      log,
+      platform: process.platform === 'win32' ? 'win32' : 'darwin',
+      home: realRoot,
+      settings: () => [],
+      agents: () => ['droid'],
+      configFolder: () => path.join(realRoot, '.factory'),
+      codexSkills: () => Promise.resolve(null),
+      kettu: () => Promise.reject(new Error('not used')),
+      kettuOn: () => true,
+    })
+
+    const listed = await service.skills(false, true)
+    expect(listed.own.map((s) => [s.agentId, s.name])).toEqual([['droid', 'droid-native']])
   })
 })
 

@@ -344,7 +344,7 @@ export const HARNESS_CAPABILITIES: Readonly<Record<HarnessId, HarnessCapabilityM
   copilot: acpProfile(SUPPORTED),
   cursor: acpProfile(SUPPORTED),
   devin: acpProfile(SUPPORTED),
-  droid: acpProfile(SUPPORTED),
+  droid: acpProfile(SUPPORTED, { steering: SUPPORTED, usageHistory: SUPPORTED }),
   grok: acpProfile(SUPPORTED, { usageHistory: SUPPORTED }),
   junie: acpProfile(SUPPORTED, {
     sideChat: {

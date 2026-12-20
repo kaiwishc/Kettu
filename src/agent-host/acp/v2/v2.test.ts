@@ -4218,4 +4218,82 @@ describe('DualAcpConnection protocol negotiation', () => {
     ])
     expect(geminiResult.replay).toEqual([`Replayed text.\n${leaked}`])
   })
+
+  it('tags Factory Droid skills via disk scan across setup backfill, updates, and hooks.env.HOME without touching agy', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v2-droid-skills-'))
+    try {
+      const cwd = path.join(root, 'repo')
+      const home = path.join(root, 'home')
+      await mkdir(path.join(cwd, '.factory', 'skills', 'droid-local'), { recursive: true })
+      await writeFile(
+        path.join(cwd, '.factory', 'skills', 'droid-local', 'SKILL.md'),
+        '---\nname: droid-local\ndescription: Droid local skill\n---\n',
+      )
+      await mkdir(path.join(home, '.factory', 'skills', 'droid-global'), { recursive: true })
+      await writeFile(
+        path.join(home, '.factory', 'skills', 'droid-global', 'SKILL.md'),
+        '---\nname: droid-global\ndescription: Droid global skill\n---\n',
+      )
+
+      let clientCtx: { notify: (method: string, params: unknown) => Promise<void> } | null = null
+      const app = v2Agent({ name: 'Factory Droid' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'Factory Droid', version: '0.251.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, (ctx) => {
+          clientCtx = ctx.client
+          return {
+            sessionId: 's-droid-v2',
+            availableCommands: [
+              { name: 'droid-local', description: 'local', type: 'command' },
+              { name: 'droid-global', description: 'global', type: 'command' },
+              { name: 'plan', description: 'builtin', type: 'command' },
+            ],
+          }
+        })
+
+      const { hooks } = makeHooks({ agentId: 'droid', env: { HOME: home } })
+      const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+      try {
+        await conn.initialize('2.0.0')
+        const { sessionId } = await conn.newSession(cwd)
+        const { target, context } = makeTarget()
+        conn.register(sessionId, target)
+
+        await vi.waitFor(() => {
+          const actual = Object.fromEntries(
+            context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          )
+          expect(actual).toEqual({
+            'droid-local': 'skill',
+            'droid-global': 'skill',
+            plan: undefined,
+          })
+        })
+
+        await clientCtx!.notify(v2Methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [
+              { name: 'droid-global', description: 'global', type: 'command' },
+              { name: 'compact', description: 'builtin', type: 'command' },
+            ],
+          },
+        })
+        await vi.waitFor(() => {
+          const actual = Object.fromEntries(
+            context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          )
+          expect(actual).toEqual({ 'droid-global': 'skill', compact: undefined })
+        })
+      } finally {
+        conn.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })

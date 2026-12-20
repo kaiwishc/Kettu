@@ -705,6 +705,10 @@ export interface IpcInvokeContract {
     args: [agentId: string, variable: string, value: string | null]
     result: void
   }
+  'marketplace:set-vendor-usage-key': {
+    args: [agentId: string, variable: string, value: string | null]
+    result: void
+  }
   'ssh-vault:get': { args: []; result: SshVaultSnapshot }
   'ssh-vault:set-enabled': { args: [enabled: boolean]; result: SshVaultSnapshot }
   'ssh-vault:upsert-server': { args: [input: SshServerUpsertInput]; result: ManagedSshServer }
@@ -1499,6 +1503,7 @@ export interface KettuApi {
      */
     setKeys(patch: MarketKeysPatch): Promise<MarketKeyState>
     setAgentEnv(agentId: string, variable: string, value: string | null): Promise<void>
+    setVendorUsageKey(agentId: string, variable: string, value: string | null): Promise<void>
   }
   /** Host-local Managed SSH Servers vault, shared credentials, import and audit log. */
   sshVault: {

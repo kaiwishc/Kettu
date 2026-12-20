@@ -394,6 +394,7 @@ export interface HostAdminDeps {
   marketKeys: {
     set(patch: unknown): Promise<MarketKeyState>
     setAgentEnv(agentId: string, variable: string, value: string | null): Promise<void>
+    setVendorUsageKey(agentId: string, variable: string, value: string | null): Promise<void>
   }
   /** Host-local Managed SSH Servers vault; optional for hosts or tests without it. */
   sshVault?: SshVault | null
@@ -871,6 +872,17 @@ export class HostAdmin {
           throw invalid('The agent environment key request is invalid')
         }
         return this.deps.marketKeys.setAgentEnv(agentId, variable, value)
+      }
+      case 'marketplace.setVendorUsageKey': {
+        const { agentId, variable, value } = fields(params)
+        if (
+          typeof agentId !== 'string' ||
+          typeof variable !== 'string' ||
+          (value !== null && typeof value !== 'string')
+        ) {
+          throw invalid('The usage key request is invalid')
+        }
+        return this.deps.marketKeys.setVendorUsageKey(agentId, variable, value)
       }
       case 'remote.status':
         return this.deps.remoteStatus()

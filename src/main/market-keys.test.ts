@@ -1030,3 +1030,49 @@ describe('model provider API keys', () => {
     expect(reloaded.contentsForHost().providerKeysPlainText).toBe(true)
   })
 })
+
+describe('vendor usage keys', () => {
+  it('keeps vendorUsageKeys isolated from agentEnv, persists encrypted, hides values from state, and clears cleanly', async () => {
+    const keys = await load()
+    await keys.setVendorUsageKey('droid', 'FACTORY_API_KEY', '  fk-usage-secret-123  ')
+    expect(keys.vendorUsageKeysState()).toEqual({ droid: ['FACTORY_API_KEY'] })
+    expect(JSON.stringify(keys.vendorUsageKeysState())).not.toContain('fk-usage-secret-123')
+    expect(keys.agentEnvState()).toEqual({})
+    expect(keys.contentsForHost().agentEnv).toEqual({})
+    expect(keys.contentsForHost().vendorUsageKeys).toEqual({
+      droid: { FACTORY_API_KEY: 'fk-usage-secret-123' },
+    })
+    expect(await fileText()).not.toContain('fk-usage-secret-123')
+
+    const reloaded = await load()
+    expect(reloaded.contentsForHost().vendorUsageKeys).toEqual({
+      droid: { FACTORY_API_KEY: 'fk-usage-secret-123' },
+    })
+
+    await reloaded.setVendorUsageKey('droid', 'FACTORY_API_KEY', null)
+    expect(reloaded.vendorUsageKeysState()).toEqual({})
+    expect(reloaded.contentsForHost().vendorUsageKeys).toBeUndefined()
+    expect((await load()).contentsForHost().vendorUsageKeys).toBeUndefined()
+  })
+
+  it('rejects empty, whitespace, newline, and NUL vendor usage key values', async () => {
+    const keys = await load()
+    for (const bad of ['', '   ', 'fk-a\nb', 'fk-a\rb', 'fk-a\0b']) {
+      await expect(keys.setVendorUsageKey('droid', 'FACTORY_API_KEY', bad)).rejects.toMatchObject({
+        code: 'invalid_params',
+      })
+    }
+
+    await keys.setVendorUsageKey('droid~work', 'FACTORY_API_KEY', 'fk-work-key')
+    expect(keys.vendorUsageKeysState()).toEqual({ 'droid~work': ['FACTORY_API_KEY'] })
+    await keys.setVendorUsageKey('droid~work', 'FACTORY_API_KEY', null)
+
+    await expect(
+      keys.setVendorUsageKey('claude-code', 'FACTORY_API_KEY', 'fk-wrong-agent'),
+    ).rejects.toMatchObject({ code: 'invalid_params' })
+    await expect(
+      keys.setVendorUsageKey('droid', 'ANTHROPIC_API_KEY', 'sk-wrong-var'),
+    ).rejects.toMatchObject({ code: 'invalid_params' })
+    expect(keys.vendorUsageKeysState()).toEqual({})
+  })
+})

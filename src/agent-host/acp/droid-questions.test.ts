@@ -1,6 +1,9 @@
 // Factory Droid's AskUser over ACP v1 and v2: form elicitation as Kettu's question card,
 // generic MCP form fallback to ElicitationCard, and URL sign-in preservation.
 
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import {
   agent as v1Agent,
   methods as v1Methods,
@@ -12,7 +15,7 @@ import {
 } from '@agentclientprotocol/sdk/experimental/v2/unstable'
 import type { AgentId } from '@shared/agents'
 import { applyPatches, threadFromSnapshot, type ThreadState } from '@shared/thread'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { PermissionAnswer, PermissionRequest, SessionTarget } from '../connection'
 import { newTurnScope } from '../session-updates'
 import {
@@ -1065,5 +1068,73 @@ describe('Factory Droid AskUser over ACP v2 and DualAcpConnection', () => {
       content: { question_1: 'other', question_1_other: 'Violet' },
     })
     conn.close()
+  })
+
+  it('tags Droid available_commands_update skills via disk scan in ACP v1 using hooks.env.HOME', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-droid-v1-skills-'))
+    try {
+      const cwd = path.join(root, 'repo')
+      const home = path.join(root, 'home')
+      await mkdir(path.join(cwd, '.factory', 'skills', 'repo-skill'), { recursive: true })
+      await writeFile(
+        path.join(cwd, '.factory', 'skills', 'repo-skill', 'SKILL.md'),
+        '---\nname: repo-skill\ndescription: Repo droid skill\n---\n',
+      )
+      await mkdir(path.join(home, '.factory', 'skills', 'home-skill'), { recursive: true })
+      await writeFile(
+        path.join(home, '.factory', 'skills', 'home-skill', 'SKILL.md'),
+        '---\nname: home-skill\ndescription: Home droid skill\n---\n',
+      )
+
+      let clientCtx: { notify: (method: string, params: unknown) => Promise<void> } | null = null
+      const app = v1Agent({ name: 'Factory Droid' })
+        .onRequest(v1Methods.agent.initialize, () => ({
+          protocolVersion: 1,
+          agentInfo: { name: 'Factory Droid', version: '0.251.0' },
+          agentCapabilities: { loadSession: true },
+        }))
+        .onRequest(v1Methods.agent.session.new, (ctx) => {
+          clientCtx = ctx.client
+          return { sessionId: 's-droid-v1' }
+        })
+
+      const conn = AcpConnection.connect(
+        inProcessTransport(app),
+        makeHooks({ agentId: 'droid', env: { HOME: home } }),
+      )
+      try {
+        await conn.initialize('1.0.0')
+        const { sessionId } = await conn.newSession(cwd)
+        const { target, thread } = makeTarget('droid', async () => ({ answers: [] }))
+        conn.register(sessionId, target)
+
+        await clientCtx!.notify(v1Methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [
+              { name: 'repo-skill', description: 'repo' },
+              { name: 'home-skill', description: 'home' },
+              { name: 'compact', description: 'builtin' },
+            ],
+          },
+        })
+
+        await vi.waitFor(() => {
+          const actual = Object.fromEntries(
+            thread().session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          )
+          expect(actual).toEqual({
+            'repo-skill': 'skill',
+            'home-skill': 'skill',
+            compact: undefined,
+          })
+        })
+      } finally {
+        conn.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
   })
 })

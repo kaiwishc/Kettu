@@ -44,6 +44,8 @@ export interface MarketKeysPush {
   providerKeys?: Record<string, string>
   /** True when provider keys are stored in an unencrypted owner-only file (e.g. daemon). */
   providerKeysPlainText?: boolean
+  /** Plan-limit query keys by agent id and variable name; never injected into agent subprocesses. */
+  vendorUsageKeys?: Record<string, Record<string, string>>
 }
 
 // Version 1 held only the input values.
@@ -96,6 +98,7 @@ interface Contents {
   botChannelSecrets: Keys
   backupKey: string | null
   providerKeys: Map<string, string>
+  vendorUsageKeys: Keys
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -242,6 +245,7 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
         botChannelSecrets: new Map(),
         backupKey: null,
         providerKeys: new Map(),
+        vendorUsageKeys: new Map(),
       }
     )
   }
@@ -261,6 +265,9 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
   if (backupKey !== null && !isBackupKey(backupKey)) return null
   const providerKeys =
     raw.providerKeys === undefined ? new Map() : parseProviderKeys(raw.providerKeys)
+  // Added within version 3: a file without it holds none.
+  const vendorUsageKeys =
+    raw.vendorUsageKeys === undefined ? new Map() : parseValues(raw.vendorUsageKeys)
   return (
     keys &&
     oauth &&
@@ -268,7 +275,8 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
     pluginSecrets &&
     botWebhookSecrets &&
     botChannelSecrets &&
-    providerKeys && {
+    providerKeys &&
+    vendorUsageKeys && {
       keys,
       oauth,
       agentEnv,
@@ -277,6 +285,7 @@ function parseContents(raw: unknown, version: 1 | 2 | 3): Contents | null {
       botChannelSecrets,
       backupKey,
       providerKeys,
+      vendorUsageKeys,
     }
   )
 }
@@ -296,6 +305,7 @@ function contentsObject({
   botChannelSecrets,
   backupKey,
   providerKeys,
+  vendorUsageKeys,
 }: Contents): MarketKeysPush {
   return {
     values: toObject(keys),
@@ -308,6 +318,7 @@ function contentsObject({
     ...(botChannelSecrets.size > 0 ? { botChannelSecrets: toObject(botChannelSecrets) } : {}),
     ...(backupKey ? { backupKey } : {}),
     ...(providerKeys.size > 0 ? { providerKeys: Object.fromEntries(providerKeys) } : {}),
+    ...(vendorUsageKeys.size > 0 ? { vendorUsageKeys: toObject(vendorUsageKeys) } : {}),
   }
 }
 
@@ -336,6 +347,7 @@ function pruned(
     botChannelSecrets,
     backupKey,
     providerKeys,
+    vendorUsageKeys,
   }: Contents,
   servers: readonly MarketServer[],
 ): Contents {
@@ -348,6 +360,7 @@ function pruned(
     botChannelSecrets,
     backupKey,
     providerKeys,
+    vendorUsageKeys,
   }
   for (const server of servers) {
     const inputs = keys.get(server.id)
@@ -453,6 +466,7 @@ export class MarketKeys {
       botChannelSecrets: new Map(),
       backupKey: null,
       providerKeys: new Map(),
+      vendorUsageKeys: new Map(),
     }
     const canEncrypt = await cipher.available()
     let storedPlainText = !canEncrypt
@@ -545,6 +559,60 @@ export class MarketKeys {
     return Object.fromEntries(
       [...this.contents.agentEnv].map(([id, vars]) => [id, [...vars.keys()]]),
     )
+  }
+
+  /** Which usage-only key names each agent has stored; never the values. */
+  vendorUsageKeysState(): Record<string, string[]> {
+    return Object.fromEntries(
+      [...this.contents.vendorUsageKeys].map(([id, vars]) => [id, [...vars.keys()]]),
+    )
+  }
+
+  /**
+   * Keeps or, with null, clears a key used only for vendor plan-limit queries. These values are
+   * never injected into agent subprocess environments or `agentEnv`.
+   */
+  async setVendorUsageKey(agentId: string, variable: string, value: string | null): Promise<void> {
+    if (
+      typeof agentId !== 'string' ||
+      !agentId ||
+      agentId.length > MAX_SERVER_ID ||
+      typeof variable !== 'string' ||
+      !variable ||
+      variable.length > MAX_INPUT_NAME
+    ) {
+      throw invalid('The agent and usage key variable must be named')
+    }
+    const isDroidAgent = agentId === 'droid' || /^droid~[A-Za-z0-9._-]+$/.test(agentId)
+    if (!isDroidAgent || variable !== 'FACTORY_API_KEY') {
+      throw invalid('Only Factory Droid FACTORY_API_KEY is supported as a usage-only key')
+    }
+    if (value !== null && typeof value !== 'string') {
+      throw invalid('A usage key value is a text')
+    }
+    await this.run(async () => {
+      if (this.readOnly) throw new MarketKeysError('unavailable', readOnlyText(this.readOnly))
+      const vars = new Map(this.contents.vendorUsageKeys.get(agentId))
+      if (value === null) vars.delete(variable)
+      else {
+        const problem = valueProblem(value, true)
+        if (problem) throw invalid(valueProblemText(problem, variable))
+        const trimmed = value.trim()
+        if (trimmed.length === 0) throw invalid(valueProblemText('empty', variable))
+        if (!vars.has(variable) && vars.size >= MAX_INPUTS) {
+          throw invalid(`An agent may keep at most ${MAX_INPUTS} usage keys`)
+        }
+        vars.set(variable, trimmed)
+      }
+      const vendorUsageKeys = new Map(this.contents.vendorUsageKeys)
+      if (vars.size > 0) {
+        if (!vendorUsageKeys.has(agentId) && vendorUsageKeys.size >= MAX_MARKET_SERVERS) {
+          throw invalid(`At most ${MAX_MARKET_SERVERS} agents may keep usage keys`)
+        }
+        vendorUsageKeys.set(agentId, vars)
+      } else vendorUsageKeys.delete(agentId)
+      await this.commit({ ...this.contents, vendorUsageKeys }, value !== null)
+    })
   }
 
   async setAgentEnv(agentId: string, variable: string, value: string | null): Promise<void> {
@@ -1008,6 +1076,7 @@ export class MarketKeys {
         botChannelSecrets,
         backupKey: this.contents.backupKey,
         providerKeys,
+        vendorUsageKeys: this.contents.vendorUsageKeys,
       }
       if (!sameContents(next, this.contents)) {
         await this.commit(next, true)
@@ -1051,7 +1120,8 @@ export class MarketKeys {
       contents.botWebhookSecrets.size === 0 &&
       contents.botChannelSecrets.size === 0 &&
       contents.backupKey === null &&
-      contents.providerKeys.size === 0
+      contents.providerKeys.size === 0 &&
+      contents.vendorUsageKeys.size === 0
     ) {
       await rm(file, { force: true })
       return

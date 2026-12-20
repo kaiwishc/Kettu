@@ -24,6 +24,10 @@ import {
 } from '@shared/usage'
 import type { LogFn } from '../storage'
 import {
+  readDroidSessionUsageSnapshot,
+  type DroidSessionUsageSnapshot,
+} from '../model-requests/droid'
+import {
   AntigravitySubagentUsageCollector,
   type AntigravitySessionUsageSnapshot,
   type AntigravitySessionUsageTarget,
@@ -378,6 +382,31 @@ export class UsageManager {
       this.deps.log(
         'warn',
         `Could not read Antigravity session snapshot for ${target.acpSessionId}: ${(error as Error).message}`,
+      )
+      return null
+    }
+  }
+
+  /**
+   * Reads a Factory Droid session's on-disk cumulative tokens and API-estimated cost
+   * without writing to `usage.db` (used for session-family usage rollups).
+   */
+  async readDroidSessionSnapshot(target: {
+    acpSessionId: string
+    project: string
+  }): Promise<DroidSessionUsageSnapshot | null> {
+    if (this.stopped) return null
+    try {
+      return await readDroidSessionUsageSnapshot({
+        home: this.deps.home,
+        platform: this.deps.platform,
+        cwd: target.project,
+        acpSessionId: target.acpSessionId,
+      })
+    } catch (error) {
+      this.deps.log(
+        'warn',
+        `Could not read Factory Droid session snapshot for ${target.acpSessionId}: ${(error as Error).message}`,
       )
       return null
     }

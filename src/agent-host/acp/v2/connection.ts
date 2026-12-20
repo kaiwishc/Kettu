@@ -183,6 +183,8 @@ import {
   OpenAsks,
 } from '../agy-questions'
 import { DROID_ELICITATION, askDroidInCard, describeDroidForm } from '../droid-questions'
+import { droidSkillsWithBuiltins, scanDroidSkillsOnDisk } from '../droid-skills'
+import { droidDeclaresPromptWhileRunning } from '../droid-steering'
 import { OMP_AUTO_MODE } from '../omp-access'
 import {
   OMP_ELICITATION,
@@ -574,6 +576,12 @@ export class AcpV2Connection implements AgentConnection {
     string,
     { commands: readonly AvailableCommand[]; skills: ReadonlySet<string> | undefined }
   >()
+  /** Working directory of each Factory Droid session for disk-based skill tagging. */
+  private readonly droidSessionCwds = new Map<string, string>()
+  /** Skill names discovered on disk per Factory Droid working directory, to tag skills as stackable. */
+  private readonly droidSkillNames = new Map<string, ReadonlySet<string>>()
+  /** Latest raw commands received per Factory Droid session, re-mapped once disk skill scan finishes. */
+  private readonly droidRawCommands = new Map<string, readonly AvailableCommand[]>()
   /** Per-session subprocess identity injected by session-router (`sh.kettu/session-process`). */
   private readonly sessionProcesses = new Map<string, ProcessId>()
   /** Watches active agy prompts' acp-server logs for upstream stream timeout/retry events. */
@@ -1062,11 +1070,16 @@ export class AcpV2Connection implements AgentConnection {
         skills,
       })
     }
+    if (this.droid && SessionUpdate.isAvailableCommandsUpdate(effectiveUpdate)) {
+      this.droidRawCommands.set(sessionId, effectiveUpdate.availableCommands)
+    }
     const mapped = mapV2SessionUpdate(effectiveUpdate, context, {
       sessionId,
       terminals: this.terminals,
       echoedUserMessages: run.echoedUserMessages,
-      ...(skills ? { skills } : {}),
+      ...((skills ?? this.droidSkillsFor(sessionId))
+        ? { skills: skills ?? this.droidSkillsFor(sessionId) }
+        : {}),
     })
     if (
       this.agy &&
@@ -1669,6 +1682,8 @@ export class AcpV2Connection implements AgentConnection {
     this.sessionProcesses.delete(sessionId)
     this.agySkillCwds.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
+    this.droidSessionCwds.delete(sessionId)
+    this.droidRawCommands.delete(sessionId)
     this.codebuddyUnsyncedModels.delete(sessionId)
     this.codebuddySyncedModels.delete(sessionId)
     this.codebuddySyncInFlight.delete(sessionId)
@@ -1714,6 +1729,9 @@ export class AcpV2Connection implements AgentConnection {
     this.agySkillNames.clear()
     this.agySkillScans.clear()
     this.agyRawCommands.clear()
+    this.droidSessionCwds.clear()
+    this.droidSkillNames.clear()
+    this.droidRawCommands.clear()
     this.agyStreamRetry?.stop()
     this.agySystemStrippers.clear()
     this.codebuddyUnsyncedModels.clear()
@@ -1964,7 +1982,8 @@ export class AcpV2Connection implements AgentConnection {
         authStatus: caps.auth?.status != null,
         steering:
           (init._meta as { steering?: { supported?: unknown } } | null | undefined)?.steering
-            ?.supported === true,
+            ?.supported === true ||
+          (this.droid && droidDeclaresPromptWhileRunning(caps._meta)),
         additionalDirectories: this.supportsAdditionalDirectories,
         mcpHttp: this.mcpSupport.http,
         mcpSse: false,
@@ -2408,6 +2427,59 @@ export class AcpV2Connection implements AgentConnection {
     this.agySkillScans.set(cwd, scan)
   }
 
+  private droidHomeDir(): string | null {
+    const platform = this.hooks.platform ?? (process.platform as Platform)
+    return (
+      this.hooks.home ??
+      (this.hooks.env
+        ? (getEnv(this.hooks.env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? null)
+        : null)
+    )
+  }
+
+  private droidSkillsFor(sessionId: string): ReadonlySet<string> | undefined {
+    if (!this.droid) return undefined
+    const cwd = this.droidSessionCwds.get(this.rootOf(sessionId))
+    return droidSkillsWithBuiltins(cwd ? this.droidSkillNames.get(cwd) : undefined)
+  }
+
+  private retagDroidCommands(cwd: string, names: ReadonlySet<string>, onlyRoot?: string): void {
+    const merged = droidSkillsWithBuiltins(names)
+    if (merged.size === 0 || this.isClosed) return
+    for (const [id, raw] of this.droidRawCommands) {
+      if (raw.length === 0) continue
+      const root = this.rootOf(id)
+      if (onlyRoot !== undefined && root !== onlyRoot) continue
+      if (this.droidSessionCwds.get(root) !== cwd) continue
+      this.applySetupCommands(id, mapV2Commands(raw, merged))
+    }
+  }
+
+  /** Discovers disk skills for Factory Droid working directories and re-tags buffered commands. */
+  private trackDroidSkills(sessionId: string, cwd: string): void {
+    if (!this.droid) return
+    this.droidSessionCwds.set(sessionId, cwd)
+    const cached = this.droidSkillNames.get(cwd)
+    if (cached) {
+      this.droidSkillNames.delete(cwd)
+      this.droidSkillNames.set(cwd, cached)
+      this.retagDroidCommands(cwd, cached, sessionId)
+      return
+    }
+    const home = this.droidHomeDir() || os.homedir()
+    void scanDroidSkillsOnDisk(cwd, home)
+      .then((names) => {
+        if (this.isClosed) return
+        this.droidSkillNames.delete(cwd)
+        this.droidSkillNames.set(cwd, names)
+        while (this.droidSkillNames.size > 64) {
+          this.droidSkillNames.delete(this.droidSkillNames.keys().next().value!)
+        }
+        this.retagDroidCommands(cwd, names)
+      })
+      .catch(() => {})
+  }
+
   private recordAndApplySetupCommands(
     sessionId: string,
     availableCommands: readonly AvailableCommand[] | null | undefined,
@@ -2420,7 +2492,17 @@ export class AcpV2Connection implements AgentConnection {
         this.agyRawCommands.delete(sessionId)
       }
     }
-    this.applySetupCommands(sessionId, mapV2Commands(availableCommands, skills))
+    if (this.droid) {
+      if (availableCommands && availableCommands.length > 0) {
+        this.droidRawCommands.set(sessionId, availableCommands)
+      } else {
+        this.droidRawCommands.delete(sessionId)
+      }
+    }
+    this.applySetupCommands(
+      sessionId,
+      mapV2Commands(availableCommands, skills ?? this.droidSkillsFor(sessionId)),
+    )
   }
 
   private applySetupCommands(sessionId: string, commands: SlashCommand[]): void {
@@ -2507,6 +2589,7 @@ export class AcpV2Connection implements AgentConnection {
     }
     // In v2, setup responses carry the authoritative `availableCommands` (omitted means none).
     this.trackAgySkills(response.sessionId, cwd)
+    this.trackDroidSkills(response.sessionId, cwd)
     this.recordAndApplySetupCommands(response.sessionId, response.availableCommands)
     const ensuredConfig = await this.ensureAgyModelForSession(
       response.sessionId,
@@ -2572,6 +2655,7 @@ export class AcpV2Connection implements AgentConnection {
     }
     this.recordSessionProcess(sessionId, response._meta)
     this.trackAgySkills(sessionId, cwd)
+    this.trackDroidSkills(sessionId, cwd)
     this.recordAndApplySetupCommands(sessionId, response.availableCommands)
     const ensuredConfig = await this.ensureAgyModelForSession(
       sessionId,
@@ -2611,6 +2695,7 @@ export class AcpV2Connection implements AgentConnection {
     )
     this.recordSessionProcess(sessionId, response._meta)
     this.trackAgySkills(sessionId, cwd)
+    this.trackDroidSkills(sessionId, cwd)
     this.recordAndApplySetupCommands(sessionId, response.availableCommands)
     const previousModel = this.agy
       ? agyModelOptionOf(this.knownAgyConfig(sessionId))?.value
@@ -2732,6 +2817,7 @@ export class AcpV2Connection implements AgentConnection {
       }
     }
     this.trackAgySkills(response.sessionId, cwd)
+    this.trackDroidSkills(response.sessionId, cwd)
     this.recordAndApplySetupCommands(response.sessionId, response.availableCommands)
     const sourceModel = this.agy
       ? agyModelOptionOf(this.knownAgyConfig(sessionId))?.value
@@ -2856,6 +2942,8 @@ export class AcpV2Connection implements AgentConnection {
     this.sessionProcesses.delete(sessionId)
     this.agySkillCwds.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
+    this.droidSessionCwds.delete(sessionId)
+    this.droidRawCommands.delete(sessionId)
     this.unprompted.delete(sessionId)
     this.agyHidden.delete(sessionId)
     this.fullAccessSessions.delete(sessionId)

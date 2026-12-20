@@ -1477,6 +1477,15 @@ export function registerIpcHandlers({
     }
     return marketKeys.setAgentEnv(agentId, variable, value)
   })
+  handle('marketplace:set-vendor-usage-key', 3, (_, agentId, variable, value) => {
+    if (typeof agentId !== 'string' || typeof variable !== 'string') {
+      throw new TypeError('The agent and usage key variable must be named')
+    }
+    if (value !== null && typeof value !== 'string') {
+      throw new TypeError('The usage key value must be text or null')
+    }
+    return marketKeys.setVendorUsageKey(agentId, variable, value)
+  })
   handle('ssh-vault:get', 0, () => sshVault.snapshot())
   handle('ssh-vault:set-enabled', 1, (_, enabled) => {
     if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean')

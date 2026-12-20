@@ -283,6 +283,8 @@ import {
   OpenAsks,
 } from './agy-questions'
 import { DROID_ELICITATION, askDroidInCard, describeDroidForm } from './droid-questions'
+import { droidSkillsWithBuiltins, scanDroidSkillsOnDisk } from './droid-skills'
+import { DroidPromptChain, droidDeclaresPromptWhileRunning } from './droid-steering'
 import {
   AgySubagents,
   agyStore,
@@ -1083,6 +1085,9 @@ export class AcpConnection implements AgentConnection {
   private readonly agyUserAskRules = new AgyUserAskRules()
   /** The prompts of each agy turn running, for an agy that takes a message into one. */
   private readonly chains = new Map<string, PromptChain>()
+  /** Running Factory Droid turns that accept concurrent `session/prompt` steering. */
+  private readonly droidChains = new Map<string, DroidPromptChain>()
+  private droidPromptWhileRunning = false
   /** agy's commands, by session: the turn's, and those that outlived theirs. */
   private readonly agyCommands = new Map<string, AgyCommands>()
   /** 各会话专属底层子进程身份（由 session-router 注入），用于精准限定进程树停止边界。 */
@@ -1114,6 +1119,12 @@ export class AcpConnection implements AgentConnection {
     string,
     { commands: readonly AvailableCommand[]; skills: ReadonlySet<string> | undefined }
   >()
+  /** Working directory of each Factory Droid session for disk-based skill tagging. */
+  private readonly droidSessionCwds = new Map<string, string>()
+  /** Skill names discovered on disk per Factory Droid working directory, to tag skills as stackable. */
+  private readonly droidSkillNames = new Map<string, ReadonlySet<string>>()
+  /** Latest raw commands received per Factory Droid session, re-mapped once disk skill scan finishes. */
+  private readonly droidRawCommands = new Map<string, readonly AvailableCommand[]>()
   /** The session each of agy's sub-agents was loaded under. */
   private readonly subagentParents = new Map<string, string>()
   /** Sub-agents opened again whose replay Kettu already shows. */
@@ -2171,6 +2182,15 @@ export class AcpConnection implements AgentConnection {
         this.agyRawCommands.set(sessionId, { commands: update.availableCommands, skills })
         return mapSessionUpdate(update, ctx, skills)
       }
+      if (this.droid && update.sessionUpdate === 'available_commands_update') {
+        this.droidRawCommands.set(sessionId, update.availableCommands)
+        const cwd = this.droidSessionCwds.get(sessionId) ?? this.hiddenCwds.get(sessionId)
+        return mapSessionUpdate(
+          update,
+          ctx,
+          droidSkillsWithBuiltins(cwd ? this.droidSkillNames.get(cwd) : undefined),
+        )
+      }
       let mappedUpdate = update
       if (this.agy && update.sessionUpdate === 'usage_update' && !ctx.replaying) {
         const win = this.windowStateOf(sessionId)
@@ -2821,6 +2841,9 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
+    this.droidSessionCwds.delete(sessionId)
+    this.droidRawCommands.delete(sessionId)
+    this.droidChains.delete(sessionId)
     if (this.agyUsageGuest && this.agyUsageGuest.pid !== null) {
       const stillAlive = [...this.sessionProcesses.values()].some(
         (proc) => proc.pid === this.agyUsageGuest?.pid,
@@ -2884,6 +2907,10 @@ export class AcpConnection implements AgentConnection {
     this.agySkillNames.clear()
     this.agySkillScans.clear()
     this.agyRawCommands.clear()
+    this.droidSessionCwds.clear()
+    this.droidSkillNames.clear()
+    this.droidRawCommands.clear()
+    this.droidChains.clear()
     this.agyBoundProbed.clear()
     this.agyUsageGuest = null
     this.agyPromptUsageCapture.clear()
@@ -3137,6 +3164,7 @@ export class AcpConnection implements AgentConnection {
     const canForkAtMessage =
       session.fork != null &&
       (forksAtMessage(init.agentInfo) || acpDeclaresForkAtMessage(session.fork, caps._meta))
+    this.droidPromptWhileRunning = this.droid && droidDeclaresPromptWhileRunning(caps._meta)
     const result: AgentInit = {
       protocolVersion: init.protocolVersion,
       name: init.agentInfo?.title ?? init.agentInfo?.name ?? null,
@@ -3156,11 +3184,12 @@ export class AcpConnection implements AgentConnection {
         logout: caps.auth?.logout != null,
         authStatus: caps.auth?.status != null,
         // `_session/steering`, an extension advertised in the response's own `_meta`; agy takes a
-        // prompt into the running turn instead.
+        // prompt into the running turn instead, and Factory Droid advertises `promptWhileRunning`.
         steering:
           (init._meta as { steering?: { supported?: unknown } } | null | undefined)?.steering
             ?.supported === true ||
-          (this.agy && steersAgy(init.agentInfo?.version ?? null)),
+          (this.agy && steersAgy(init.agentInfo?.version ?? null)) ||
+          this.droidPromptWhileRunning,
         additionalDirectories: Boolean(session.additionalDirectories),
         mcpHttp:
           caps.mcpCapabilities?.http === true || takesHttpUndeclared(this.hooks.agentId, init),
@@ -3596,6 +3625,7 @@ export class AcpConnection implements AgentConnection {
       this.openedAgy(response.sessionId, cwd, options)
       this.agyMetrics?.onNewSession(response.sessionId)
     }
+    if (this.droid) this.trackDroidSkills(response.sessionId, cwd)
     const hasNativeModelOption = this.hasNativeModelOption(response.configOptions)
     const ensuredConfig = await this.ensureAgyModelForSession(
       response.sessionId,
@@ -3690,6 +3720,7 @@ export class AcpConnection implements AgentConnection {
     this.recordSessionProcess(sessionId, response._meta)
     this.allowWithoutAsking(sessionId, options)
     this.openedAgy(sessionId, cwd, options)
+    if (this.droid) this.trackDroidSkills(sessionId, cwd)
     this.agyMetrics?.onExistingSession(sessionId)
     await this.agySwarm?.refresh(sessionId)
     await this.subagents?.replay(sessionId)
@@ -3842,6 +3873,7 @@ export class AcpConnection implements AgentConnection {
     this.recordSessionProcess(sessionId, response._meta)
     this.allowWithoutAsking(sessionId, options)
     this.openedAgy(sessionId, cwd, options)
+    if (this.droid) this.trackDroidSkills(sessionId, cwd)
     this.agyMetrics?.onExistingSession(sessionId)
     // Its process started again, without the sub-agents or background commands it ran.
     this.clearSessionCommands(sessionId)
@@ -3949,6 +3981,57 @@ export class AcpConnection implements AgentConnection {
         if (this.agySkillScans.get(cwd) === scan) this.agySkillScans.delete(cwd)
       })
     this.agySkillScans.set(cwd, scan)
+  }
+
+  private droidHomeDir(): string | null {
+    const platform = this.hooks.platform ?? (process.platform as Platform)
+    return (
+      this.hooks.home ??
+      (this.hooks.env
+        ? (getEnv(this.hooks.env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? null)
+        : null)
+    )
+  }
+
+  private retagDroidCommands(cwd: string, names: ReadonlySet<string>, onlySession?: string): void {
+    const merged = droidSkillsWithBuiltins(names)
+    if (merged.size === 0 || this.isClosed) return
+    for (const [id, raw] of this.droidRawCommands) {
+      if (raw.length === 0) continue
+      if (onlySession !== undefined && id !== onlySession) continue
+      const sessionCwd = this.droidSessionCwds.get(id) ?? this.hiddenCwds.get(id)
+      if (sessionCwd !== cwd) continue
+      const target = this.targets.get(id)
+      if (!target) continue
+      target.apply({
+        patches: [{ op: 'session.update', changes: { commands: mapCommands(raw, merged) } }],
+        effects: [],
+      })
+    }
+  }
+
+  private trackDroidSkills(sessionId: string, cwd: string): void {
+    if (!this.droid) return
+    this.droidSessionCwds.set(sessionId, cwd)
+    const cached = this.droidSkillNames.get(cwd)
+    if (cached) {
+      this.droidSkillNames.delete(cwd)
+      this.droidSkillNames.set(cwd, cached)
+      this.retagDroidCommands(cwd, cached, sessionId)
+      return
+    }
+    const home = this.droidHomeDir() || os.homedir()
+    void scanDroidSkillsOnDisk(cwd, home)
+      .then((names) => {
+        if (this.isClosed) return
+        this.droidSkillNames.delete(cwd)
+        this.droidSkillNames.set(cwd, names)
+        while (this.droidSkillNames.size > 64) {
+          this.droidSkillNames.delete(this.droidSkillNames.keys().next().value!)
+        }
+        this.retagDroidCommands(cwd, names)
+      })
+      .catch(() => {})
   }
 
   /** 构造 Antigravity 旧版 CLI 不支持原生 `session/fork` 的降级提示错误。 */
@@ -4119,6 +4202,7 @@ export class AcpConnection implements AgentConnection {
         this.agyMetrics?.onExistingSession(response.sessionId)
       }
     }
+    if (this.droid) this.trackDroidSkills(response.sessionId, cwd)
     const sourceModel = this.agy
       ? agyModelOptionOf(this.agyKnownConfig(sessionId))?.value
       : undefined
@@ -4269,6 +4353,9 @@ export class AcpConnection implements AgentConnection {
     this.agyBoundProbed.delete(sessionId)
     this.agyOpened.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
+    this.droidSessionCwds.delete(sessionId)
+    this.droidRawCommands.delete(sessionId)
+    this.droidChains.delete(sessionId)
     this.agySuppressedMessages.delete(sessionId)
     this.clearLoadedSubagentsOf(sessionId)
     this.subagentParents.delete(sessionId)
@@ -4565,6 +4652,14 @@ export class AcpConnection implements AgentConnection {
               attempt = await chain.settle()
             } finally {
               if (this.chains.get(sessionId) === chain) this.chains.delete(sessionId)
+            }
+          } else if (this.droidPromptWhileRunning) {
+            const chain = new DroidPromptChain(sent)
+            this.droidChains.set(sessionId, chain)
+            try {
+              attempt = await chain.settle()
+            } finally {
+              if (this.droidChains.get(sessionId) === chain) this.droidChains.delete(sessionId)
             }
           } else {
             const response = await sent
@@ -5784,6 +5879,11 @@ export class AcpConnection implements AgentConnection {
         }
       }
       return outcome
+    }
+    if (this.droidPromptWhileRunning) {
+      const chain = this.droidChains.get(sessionId)
+      if (!chain) return 'promptRequired'
+      return chain.steer(() => this.sendPrompt(sessionId, prompt))
     }
     const before = this.ompWait?.generationOf(sessionId)
     const response = await this.call(() =>

@@ -16,8 +16,9 @@ import type { AgentStatus, AgentTask, LimitsErrorAction, PlanLimit } from '@shar
 import { signsInWithKeyOnly } from '@shared/agents'
 import { summarizeAgentPlanLimits } from '@shared/plan-limits'
 import { resolveSignInRecovery } from '@shared/sign-in-recovery'
-import type { HarnessId } from '@shared/thread'
+import type { AgentId, HarnessId } from '@shared/thread'
 import { Icon } from '@renderer/components/affect/app-shell'
+import { ProtectedSurface } from '@renderer/components/ui/protected-surface'
 import { useRefresh } from '@renderer/components/refresh'
 import { FIX_URLS, type ProblemFix } from '@renderer/features/agents/harness-problem'
 import { usesModelProviders } from '@renderer/features/agents/readiness'
@@ -51,6 +52,7 @@ import {
   LoadingDots,
   Meter,
   SetButton,
+  SetInput,
 } from './controls'
 import { GroupLabel, Notice, RowFrame, RowGroup, RowShell, RowText } from './rows'
 import { openInstall } from './harness-install'
@@ -568,6 +570,72 @@ function LimitsVerifyNotice({
 }
 
 /** Plan usage, one row per window, read afresh while the page shows. */
+function VendorUsageKeyRow({
+  agentId,
+  usageKey,
+  onSaved,
+}: {
+  agentId: AgentId
+  usageKey: { variable: string; set: boolean }
+  onSaved?: () => void
+}) {
+  const { t } = useTranslation(['settings'])
+  const { api } = useHostScope()
+  const [value, setValue] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const save = async (next: string | null): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      await api.setVendorUsageKey(agentId, usageKey.variable, next)
+      setValue('')
+      onSaved?.()
+    } catch (e) {
+      setError(errorMessage(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <ProtectedSurface surface="secret-entry" scope="settings">
+      <RowFrame
+        text={
+          <RowText
+            name={usageKey.variable}
+            description={usageKey.set ? t('agents.usageKey.set') : t('agents.usageKey.notSet')}
+          />
+        }
+      >
+        <ControlError error={error} />
+        <SetInput
+          type="password"
+          value={value}
+          autoComplete="off"
+          spellCheck={false}
+          aria-label={usageKey.variable}
+          placeholder={usageKey.variable}
+          className="k-mono"
+          onChange={(event) => setValue(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter' && !event.nativeEvent.isComposing && value.trim() && !busy) {
+              void save(value)
+            }
+          }}
+        />
+        <SetButton loading={busy} disabled={busy || !value.trim()} onClick={() => void save(value)}>
+          {t('agents.key.save')}
+        </SetButton>
+        {usageKey.set && (
+          <SetButton variant="ghost" disabled={busy} onClick={() => void save(null)}>
+            {t('agents.key.clear')}
+          </SetButton>
+        )}
+      </RowFrame>
+    </ProtectedSurface>
+  )
+}
+
 export function UsageGroup({
   status,
   reading,
@@ -657,6 +725,22 @@ export function UsageGroup({
   // A read this page asked for, else the host's record of the last read, whoever asked for it.
   const readError = localError ?? status.limitsError ?? null
   const verifyAction = resolveLimitsErrorAction(status, readError, localError)
+  const refreshLimitsNow = () => {
+    const targetId = status.id
+    const snapshotObserved = observed
+    setActionFailure(null)
+    setRefreshFailure(null)
+    void refresh
+      .run(() => request('agents.refreshLimits', { agentId: targetId, force: true }))
+      .catch((e: unknown) =>
+        setRefreshFailure({
+          agentId: targetId,
+          error: errorMessage(e),
+          observed: snapshotObserved,
+        }),
+      )
+  }
+
   const actions =
     hasUsage && readable ? (
       <>
@@ -669,21 +753,7 @@ export function UsageGroup({
           label={t('agents.refreshUsage')}
           icon={RefreshIcon}
           busy={refresh.phase === 'turning'}
-          onClick={() => {
-            const targetId = status.id
-            const snapshotObserved = observed
-            setActionFailure(null)
-            setRefreshFailure(null)
-            void refresh
-              .run(() => request('agents.refreshLimits', { agentId: targetId, force: true }))
-              .catch((e: unknown) =>
-                setRefreshFailure({
-                  agentId: targetId,
-                  error: errorMessage(e),
-                  observed: snapshotObserved,
-                }),
-              )
-          }}
+          onClick={refreshLimitsNow}
         />
       </>
     ) : null
@@ -823,6 +893,15 @@ export function UsageGroup({
             {readError}
           </p>
         ))}
+      {status.usageKey && (
+        <RowGroup>
+          <VendorUsageKeyRow
+            agentId={status.id}
+            usageKey={status.usageKey}
+            onSaved={refreshLimitsNow}
+          />
+        </RowGroup>
+      )}
     </section>
   )
 }

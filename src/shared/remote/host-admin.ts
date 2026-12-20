@@ -1053,6 +1053,10 @@ export interface HostAdminContract {
     params: { agentId: string; variable: string; value: string | null }
     result: void
   }
+  'marketplace.setVendorUsageKey': {
+    params: { agentId: string; variable: string; value: string | null }
+    result: void
+  }
   'remote.status': { params: undefined; result: RemoteStatus }
   /** Allowed for paired desktop apps on daemons, or authenticated web clients when `webRemoteAdmin` is on. */
   'remote.pair': { params: undefined; result: number | null }
@@ -1316,6 +1320,7 @@ const METHODS: Record<HostAdminMethod, true> = {
   'settings.setShellPath': true,
   'marketplace.setKeys': true,
   'marketplace.setAgentEnv': true,
+  'marketplace.setVendorUsageKey': true,
   'remote.status': true,
   'remote.pair': true,
   'remote.closePairing': true,

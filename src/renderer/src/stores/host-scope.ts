@@ -109,6 +109,8 @@ export interface ScopeApi {
   storage: KettuApi['storage']
   /** Sets or clears a variable an agent of the host starts with; the value is never read back. */
   setAgentEnv: KettuApi['marketplace']['setAgentEnv']
+  /** Sets or clears a usage-only key for plan limit queries; never passed to agent subprocesses. */
+  setVendorUsageKey: KettuApi['marketplace']['setVendorUsageKey']
   /** Host-local Managed SSH Servers vault, shared credentials, import and audit log. */
   sshVault: KettuApi['sshVault']
 }
@@ -207,6 +209,8 @@ export const LOCAL_SCOPE: HostScope = {
     },
     setAgentEnv: (agentId, variable, value) =>
       window.kettu.marketplace.setAgentEnv(agentId, variable, value),
+    setVendorUsageKey: (agentId, variable, value) =>
+      window.kettu.marketplace.setVendorUsageKey(agentId, variable, value),
     get sshVault() {
       return window.kettu.sshVault
     },
@@ -963,6 +967,8 @@ function createScope(hostId: string): OtherScope {
       },
       setAgentEnv: (agentId, variable, value) =>
         admin('marketplace.setAgentEnv', { agentId, variable, value }),
+      setVendorUsageKey: (agentId, variable, value) =>
+        admin('marketplace.setVendorUsageKey', { agentId, variable, value }),
       sshVault: {
         get: () => admin('sshVault.get'),
         setEnabled: (enabled) => admin('sshVault.setEnabled', { enabled }),

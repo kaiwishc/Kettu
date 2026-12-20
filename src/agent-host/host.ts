@@ -448,6 +448,7 @@ import { createProxyAgent, resolveProxyForUrl, type SystemProxyResolver } from '
 import { claudeModelRequests } from './model-requests/claude'
 import { clineModelRequests } from './model-requests/cline'
 import { antigravityModelRequests } from './model-requests/antigravity'
+import { droidModelRequests } from './model-requests/droid'
 import { codexModelRequests } from './model-requests/codex'
 import { opencodeModelRequests } from './model-requests/opencode'
 import { piModelRequests } from './model-requests/pi'
@@ -1030,6 +1031,9 @@ export class AgentHost {
   /** Who waits for the library to hold a change, checked as each settings change arrives. */
   private libraryWaiters = new Set<() => boolean>()
   private agentEnvKeys: Record<string, Record<string, string>> = {}
+  /** Usage-only keys for plan-limit reads; never passed to launchEnv or agent subprocesses. */
+  private vendorUsageKeys: Record<string, Record<string, string>> = {}
+  private vendorUsageKeysLoaded = false
   /** The secrets the plugins declare, by plugin then key, as main's key store holds them. */
   private pluginSecrets: Record<string, Record<string, string>> = {}
   /** Plugin secret changes awaiting main's answer: null once the store holds it, else why not. */
@@ -3061,6 +3065,9 @@ export class AgentHost {
       },
       envKeyIsSet: (agentId, variable) =>
         typeof this.agentEnvKeys[agentId]?.[variable] === 'string',
+      usageEnv: (agentId) => this.vendorUsageKeys[agentId],
+      usageKeyIsSet: (agentId, variable) =>
+        typeof this.vendorUsageKeys[agentId]?.[variable] === 'string',
       isOfficialDisabled: (agentId) => this.agentProviders?.isOfficialDisabled(agentId) ?? false,
       hasUsableBoundProvider: (agentId) => this.hasUsableBoundProviderFor(agentId),
     })
@@ -3654,6 +3661,11 @@ export class AgentHost {
           }),
           antigravity: antigravityModelRequests({
             home: options.homeDir ?? os.homedir(),
+            fallback: acpModelRequests(this.acpMessages),
+          }),
+          droid: droidModelRequests({
+            home: options.homeDir ?? os.homedir(),
+            platform,
             fallback: acpModelRequests(this.acpMessages),
           }),
         },
@@ -7140,6 +7152,7 @@ export class AgentHost {
     channelSecrets?: unknown,
     providerKeys?: unknown,
     providerKeysPlainText?: unknown,
+    vendorUsageKeys?: unknown,
   ): void {
     if (sealKey !== undefined) this.backupKey = backupKey(sealKey)
     if (providerKeys !== undefined) {
@@ -7210,6 +7223,45 @@ export class AgentHost {
             `Could not restart ${agentId} after its key changed: ${(error as Error).message}`,
           )
         })
+      }
+    }
+    const initialVendorUsageKeys = !this.vendorUsageKeysLoaded
+    this.vendorUsageKeysLoaded = true
+    const previousVendorUsageKeys = this.vendorUsageKeys
+    this.vendorUsageKeys =
+      typeof vendorUsageKeys === 'object' &&
+      vendorUsageKeys !== null &&
+      !Array.isArray(vendorUsageKeys)
+        ? Object.fromEntries(
+            Object.entries(vendorUsageKeys).flatMap(([id, vars]) =>
+              typeof vars === 'object' && vars !== null && !Array.isArray(vars)
+                ? [
+                    [
+                      id,
+                      Object.fromEntries(
+                        Object.entries(vars).filter(
+                          (entry): entry is [string, string] => typeof entry[1] === 'string',
+                        ),
+                      ),
+                    ],
+                  ]
+                : [],
+            ),
+          )
+        : {}
+    if (initialVendorUsageKeys) {
+      this.agents.reconcileVendorUsageKeys()
+    } else {
+      for (const agentId of new Set([
+        ...Object.keys(previousVendorUsageKeys),
+        ...Object.keys(this.vendorUsageKeys),
+      ])) {
+        if (
+          JSON.stringify(previousVendorUsageKeys[agentId] ?? {}) !==
+          JSON.stringify(this.vendorUsageKeys[agentId] ?? {})
+        ) {
+          this.agents.vendorUsageKeyChanged(agentId as AgentId)
+        }
       }
     }
     this.marketChanged(this.settings.marketplace.mcp, previous)

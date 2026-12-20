@@ -660,6 +660,9 @@ export interface AgentManagerDeps extends DriverOverrides {
   /** The environment the agent's own process starts with, from the one it would have. */
   launchEnv?(agentId: AgentId, env: Env): Env
   envKeyIsSet?(agentId: AgentId, variable: string): boolean
+  /** Usage-only keys for vendor plan-limit reads; never passed to agent subprocesses. */
+  usageEnv?(agentId: AgentId): Record<string, string> | undefined
+  usageKeyIsSet?(agentId: AgentId, variable: string): boolean
   /** True when the agent's official/native source is disabled so background plan limit polls skip it. */
   isOfficialDisabled?(agentId: AgentId): boolean
   /** True when the agent has at least one routable bound Model API provider. */
@@ -7334,8 +7337,17 @@ export class AgentManager {
     const now = Date.now()
     let usage: VendorUsage
     try {
+      const baseEnv = this.deps.env.agentEnv(slot.id)
+      const usageOnly = this.deps.usageEnv?.(slot.id)
+      const env = usageOnly ? { ...baseEnv } : baseEnv
+      if (usageOnly) {
+        for (const [key, value] of Object.entries(usageOnly)) {
+          deleteEnv(env, key, this.deps.platform)
+          env[key] = value
+        }
+      }
       usage = await reader.read({
-        env: this.deps.env.agentEnv(slot.id),
+        env,
         home: this.deps.homeDir ?? os.homedir(),
         platform: this.deps.platform,
         now,
@@ -12190,6 +12202,41 @@ export class AgentManager {
     if (slot.def.id === 'glm') await this.readGlmSignIn(slot)
   }
 
+  /** Reconciles restored Droid limits once initial `host:market-keys` arrives on startup. */
+  reconcileVendorUsageKeys(): void {
+    for (const slot of this.slots.values()) {
+      if (slot.def.id === 'droid') {
+        this.vendorUsageKeyChanged(slot.id, { initial: true })
+      }
+    }
+  }
+
+  /** Refreshes status after a usage-only key changed without touching running agent processes. */
+  vendorUsageKeyChanged(agentId: AgentId, options?: { initial?: boolean }): void {
+    const slot = this.slots.get(agentId)
+    if (!slot) return
+    if (options?.initial) {
+      const hasKey =
+        slot.def.id !== 'droid' ||
+        this.deps.usageKeyIsSet?.(agentId, 'FACTORY_API_KEY') === true ||
+        Boolean(getEnv(this.deps.env.agentEnv(agentId), 'FACTORY_API_KEY', this.deps.platform))
+      if (hasKey) {
+        this.emit(slot)
+        return
+      }
+      if (slot.limits.size === 0 && slot.balances.length === 0 && slot.limitsError === null) {
+        return
+      }
+    }
+    slot.limits.clear()
+    slot.balances = []
+    slot.limitsReadAt = 0
+    this.clearLimitsError(slot)
+    this.resetLimitsBackoff(slot)
+    this.remember()
+    this.emit(slot)
+  }
+
   async agentEnvChanged(agentId: AgentId): Promise<void> {
     const slot = this.registeredSlot(agentId)
     const wasRequired = slot.signIn === 'required'
@@ -13152,6 +13199,14 @@ export class AgentManager {
         slot.def.id === 'deepseek' || slot.def.id === 'codebuddy' || slot.def.id === 'glm'
           ? { set: slot.apiKey, providers: false }
           : null,
+      ...(slot.def.id === 'droid'
+        ? {
+            usageKey: {
+              variable: 'FACTORY_API_KEY',
+              set: this.deps.usageKeyIsSet?.(slot.id, 'FACTORY_API_KEY') === true,
+            },
+          }
+        : {}),
       state: slot.state,
       // A running process reports the version it started on; once stopped, the binary's current
       // version on disk takes over so external upgrades show without waiting for another start.

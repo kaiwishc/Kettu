@@ -3,7 +3,7 @@
 
 /** Where a session's requests are read from. */
 export type RequestsSource =
-  'claude' | 'codex' | 'opencode' | 'cline' | 'antigravity' | 'pi' | 'acp'
+  'claude' | 'codex' | 'opencode' | 'cline' | 'antigravity' | 'droid' | 'pi' | 'acp'
 
 /** How many requests a page holds, counted back from where it starts. */
 export const REQUESTS_PAGE = 50

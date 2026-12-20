@@ -518,6 +518,8 @@ const api: KettuApi = {
     setKeys: (patch) => invoke('marketplace:set-keys', patch),
     setAgentEnv: (agentId, variable, value) =>
       invoke('marketplace:set-agent-env', agentId, variable, value),
+    setVendorUsageKey: (agentId, variable, value) =>
+      invoke('marketplace:set-vendor-usage-key', agentId, variable, value),
   },
   sshVault: {
     get: () => invoke('ssh-vault:get'),
