@@ -33,6 +33,7 @@ import { readJsonFile } from '../main/json-file'
 import { parseSettingsFile } from '../main/settings-schema'
 import { nodeSystemReleaseForRun } from '../main/system-name'
 import { accountLine, login, logout } from './account'
+import { runAgentsCli } from './agents-cli'
 import { HELP, parseCommand, PROXY_HELP, type Command } from './args'
 import { isWslLinux, runLoopbackBridge } from './bridge'
 import {
@@ -1002,7 +1003,7 @@ async function proxyCli(socket: string, data: string, command: ProxyCliCommand):
 async function run(
   command: Exclude<
     Command,
-    { kind: 'help' | 'proxy-help' | 'version' | 'usage' | 'mcp' | 'bridge' }
+    { kind: 'help' | 'proxy-help' | 'version' | 'usage' | 'mcp' | 'bridge' | 'agents' }
   >,
 ) {
   const home = os.homedir()
@@ -1077,10 +1078,11 @@ async function run(
       )
     }
     await prepareDataFolder(installData)
+    const program = await realpath(process.execPath).catch(() => process.execPath)
     const script = await realpath(process.argv[1]!)
     const installed = await installService(
       service,
-      serviceCommand(process.execPath, script, process.env, SERVICE_ENV),
+      serviceCommand(program, script, process.env, SERVICE_ENV),
       installData,
     )
     const started = await until(async () => {
@@ -1408,6 +1410,51 @@ async function main(argv: string[]): Promise<number> {
   }
   if (command.kind === 'mcp') return mcpBridge(command.args)
   if (command.kind === 'bridge') return runLoopbackBridge(command.port)
+  if (command.kind === 'agents') {
+    const stop = new AbortController()
+    const onSigint = (): void => stop.abort()
+    process.once('SIGINT', onSigint)
+    try {
+      return await runAgentsCli(command.args, {
+        signal: stop.signal,
+        ...(SUPPORTED.includes(process.platform)
+          ? {
+              toggleDaemonCliAgents: async (enabled: boolean) => {
+                const home = os.homedir()
+                const cwd = process.cwd()
+                const uid = process.getuid?.() ?? os.userInfo().uid
+                const daemonTarget = await resolveCliDaemonTarget({
+                  platform: process.platform,
+                  home,
+                  env: process.env,
+                  cwd,
+                  uid,
+                  probeControl: statusOf,
+                })
+                if (!daemonTarget.controlSocket) {
+                  throw new Failure(
+                    `The data folder's path is too long for a socket; set a shorter ${DATA_ENV}`,
+                  )
+                }
+                try {
+                  return await callControl(daemonTarget.controlSocket, 'agents.cli.set', {
+                    enabled,
+                  })
+                } catch (error) {
+                  if (error instanceof NotRunning) {
+                    throw new Failure(error.message, NOT_RUNNING)
+                  }
+                  if (error instanceof ControlError) throw new Failure(error.message)
+                  throw error
+                }
+              },
+            }
+          : {}),
+      })
+    } finally {
+      process.off('SIGINT', onSigint)
+    }
+  }
   if (!SUPPORTED.includes(process.platform)) {
     process.stderr.write('kettu: the daemon runs on macOS and Linux\n')
     return 1

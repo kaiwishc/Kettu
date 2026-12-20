@@ -1,14 +1,17 @@
 // Marketplace directory content: Discover home shelves, kind pages (Plugins, Skills, MCP servers,
 // Workflows, Themes), unified Search results, and Installed view inside the rail layout.
 
-import { lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft01Icon, ArrowRight01Icon, RefreshIcon } from '@hugeicons/core-free-icons'
 import { useTranslation } from 'react-i18next'
 import type { PublishableKind } from '@shared/market-publish'
 import { PROTOCOL_BRIDGE_PLUGIN_ID } from '@shared/native-plugins'
 import { EmptyState, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
-import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
+import {
+  useCloudOffHere,
+  useMarketplaceCatalogOffHere,
+} from '@renderer/features/settings/use-cloud-off-here'
 import { mediumAgo } from '@renderer/lib/format'
 import { isWeb } from '@renderer/lib/platform'
 import { useAccountStore } from '@renderer/stores/account'
@@ -26,22 +29,28 @@ import {
   type MarketplaceTab,
 } from '@renderer/stores/view'
 import { useHostAway } from '@renderer/stores/window-host'
-import { AppearanceDiscoverView } from './avatar-packs-ui'
+import { AppearanceDiscoverView, type AppearanceFilter } from './avatar-packs-ui'
+import { LocalCatalogOffCard } from './catalog-off-card'
 import {
   buildDiscoverAllSections,
-  buildKindDiscoverSections,
   buildSearchBuckets,
-  buildWorkflowDiscoverSections,
+  buildThemesGalleryModel,
+  type CatalogSort,
   type DiscoverKind,
   type DiscoverSectionModel,
   type DiscoverSources,
   type SearchBuckets,
+  type ThemeModeFilter,
 } from './discover-model'
 import {
   DiscoverRowColumns,
   DiscoverSearchView,
   FeaturedRow,
+  McpKindPage,
+  PluginsKindPage,
   SkillsKindPage,
+  SortDropdown,
+  WorkflowsKindPage,
 } from './discover-views'
 import { MarketPageHead, MarketRailToggleButton } from './market-rail'
 import { useMarketplaceScopeInfo, useMultiHostUpdateCheck } from './multi-host'
@@ -50,6 +59,7 @@ import { MarketAway } from './parts'
 import { openPublishFolder } from './publish-flow'
 import { QuietNote, SkeletonSection } from './rows'
 import { useInstalledSearchMatches, type InstalledSearchMatches } from './search-installed-hooks'
+import { ThemesGalleryView } from './theme-gallery'
 import { retryWorkflows, useWorkflows } from './workflow-actions'
 
 const loadInstalledView = () => import('./installed')
@@ -83,8 +93,11 @@ function communityScopeFor(tab: MarketplaceTab, query: string): CommunityScope {
   return kind ? { kind } : {}
 }
 
+const EMPTY_COMMUNITY_PAGES: DiscoverSources['communityPages'] = {}
+
 function useDiscoverSources(): DiscoverSources {
   const { hostId, useMarketplaceStore } = useHostScope()
+  const catalogOff = useMarketplaceCatalogOffHere()
   const catalog = useMarketplaceStore((s) => s.catalog)
   const catalogPending = useMarketplaceStore((s) => !s.catalog && !s.catalogError)
   const skills = useMarketplaceStore((s) => s.skills)
@@ -101,7 +114,8 @@ function useDiscoverSources(): DiscoverSources {
         : [],
     [hostId, nativeAll.plugins],
   )
-  const communityPages = useMarketplaceStore((s) => s.communityPages)
+  const rawCommunityPages = useMarketplaceStore((s) => s.communityPages)
+  const communityPages = catalogOff ? EMPTY_COMMUNITY_PAGES : rawCommunityPages
 
   return useMemo(
     () => ({
@@ -114,6 +128,7 @@ function useDiscoverSources(): DiscoverSources {
       nativePlugins,
       search,
       communityPages,
+      catalogOff,
     }),
     [
       catalog,
@@ -125,6 +140,7 @@ function useDiscoverSources(): DiscoverSources {
       nativePlugins,
       search,
       communityPages,
+      catalogOff,
     ],
   )
 }
@@ -134,12 +150,14 @@ export function Directory({
   subtab,
   forceSearch = false,
   onOpenAddGithub,
+  onOpenAddMcp,
   onOpenImport,
 }: {
   tab: MarketplaceTab
   subtab: MarketplaceInstalledTab
   forceSearch?: boolean
   onOpenAddGithub: () => void
+  onOpenAddMcp: () => void
   onOpenImport: (targetHostId?: string | null) => void
 }) {
   const { i18n } = useTranslation('marketplace')
@@ -205,23 +223,56 @@ export function Directory({
     void store.find(registry)
   }, [registry, useMarketplaceStore])
 
+  // Refresh community pages when account sign-in, cloud mode, or Local-mode catalog switch changes.
+  const accountState = useAccountStore((s) => s.status?.state ?? null)
+  const cloudOff = useCloudOffHere()
+  const catalogOff = useMarketplaceCatalogOffHere()
+
   const communityKey = !isInstalledView
     ? communityScopeKey(communityScopeFor(isSearching ? 'all' : tab, activeSearchQuery))
     : null
   useEffect(() => {
     const store = useMarketplaceStore.getState()
     if (!activeSearchQuery) store.clearCommunitySearch()
+    if (catalogOff) {
+      if (Object.keys(store.communityPages).length > 0) {
+        useMarketplaceStore.setState({ communityPages: {} })
+      }
+      return
+    }
     if (communityKey !== null) {
       store.ensureCommunity(communityScopeFor(isSearching ? 'all' : tab, activeSearchQuery))
     }
     // communityKey tracks tab and activeSearchQuery together.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [communityKey, useMarketplaceStore])
+  }, [communityKey, catalogOff, useMarketplaceStore])
 
-  // Refresh community pages when account sign-in or cloud toggle changes.
-  const accountState = useAccountStore((s) => s.status?.state ?? null)
-  const cloudOff = useCloudOffHere()
+  const prevCatalogOff = useRef(catalogOff)
   useEffect(() => {
+    const catalogToggled = prevCatalogOff.current !== catalogOff
+    prevCatalogOff.current = catalogOff
+    if (catalogOff) {
+      if (Object.keys(useMarketplaceStore.getState().communityPages).length > 0) {
+        useMarketplaceStore.setState({ communityPages: {} })
+      }
+      return
+    }
+    if (catalogToggled) {
+      const store = useMarketplaceStore.getState()
+      useMarketplaceStore.setState({ communityPages: {} })
+      void store.loadCommunity({}, true)
+      if (communityKey !== null && communityKey !== communityScopeKey({})) {
+        void store.loadCommunity(
+          communityScopeFor(isSearching ? 'all' : tab, activeSearchQuery),
+          true,
+        )
+      }
+      if (tab === 'themes') {
+        void store.loadCommunity({ kind: 'avatar-pack' }, true)
+      }
+      void store.loadCommunityInstalled(true)
+      return
+    }
     if (scope.hostId !== null || accountState === null) return
     const expected = accountState === 'signed-in' && !cloudOff
     const store = useMarketplaceStore.getState()
@@ -239,7 +290,7 @@ export function Directory({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accountState, cloudOff, scope.hostId, useMarketplaceStore])
+  }, [accountState, cloudOff, catalogOff, scope.hostId, useMarketplaceStore])
 
   const discoverSources = useDiscoverSources()
   const searchBuckets = useMemo(
@@ -291,8 +342,11 @@ export function Directory({
               subtab={subtab}
               onSubtabChange={(next) => setMarketplaceSubtab(next)}
               onOpenImport={onOpenImport}
+              onOpenAddMcp={onOpenAddMcp}
               onOpenDiscover={() => setMarketplaceTab('all')}
-              onPublishPath={(path) => openPublishFolder({ path, draftId: null })}
+              onPublishPath={
+                cloudOff ? undefined : (path) => openPublishFolder({ path, draftId: null })
+              }
               checkingUpdates={checkingUpdates}
               latestCheckedAt={latestCheckedAt}
               checkUpdatesDisabled={singleHostAway}
@@ -314,6 +368,56 @@ export function Directory({
         )}
       </MarketAway>
     </div>
+  )
+}
+
+function AppearanceKindPage({
+  src,
+  communityAvatarPacks,
+}: {
+  src: DiscoverSources
+  communityAvatarPacks: DiscoverSources['communityPages'][string]['items']
+}) {
+  const { t, i18n } = useTranslation('marketplace')
+  const scope = useHostScope()
+  const [filter, setFilter] = useState<AppearanceFilter>('all')
+  const [sort, setSort] = useState<CatalogSort>('popular')
+  const [mode, setMode] = useState<ThemeModeFilter>('all')
+
+  const themesCount = useMemo(
+    () =>
+      buildThemesGalleryModel(
+        src,
+        { mode: 'all', sort, includeBuiltIn: scope.hostId === null },
+        i18n.language,
+      ).modeCounts.all,
+    [src, sort, scope.hostId, i18n.language],
+  )
+
+  return (
+    <>
+      <MarketPageHead
+        title={t('page.tabs.themes')}
+        subtitle={t('kindIntro.themes')}
+        showScope
+        end={filter !== 'avatars' ? <SortDropdown sort={sort} onChange={setSort} /> : undefined}
+      />
+      <AppearanceDiscoverView
+        filter={filter}
+        onFilterChange={setFilter}
+        communityAvatarPacks={communityAvatarPacks}
+        themesCount={themesCount}
+        themesContent={
+          <ThemesGalleryView
+            src={src}
+            sort={sort}
+            mode={mode}
+            onModeChange={setMode}
+            showHeading={filter === 'all'}
+          />
+        }
+      />
+    </>
   )
 }
 
@@ -341,43 +445,29 @@ function DiscoverBody({
   const { t, i18n } = useTranslation('marketplace')
   const locale = i18n.language
   const { useMarketplaceStore } = useHostScope()
+  const catalogOff = useMarketplaceCatalogOffHere()
   const isSearching = query.length > 0
 
   useEffect(() => {
-    if (kind === 'themes') {
+    if (kind === 'themes' && !catalogOff) {
       void useMarketplaceStore.getState().loadCommunity({ kind: 'avatar-pack' })
     }
-  }, [kind, useMarketplaceStore])
+  }, [kind, catalogOff, useMarketplaceStore])
 
   const communityAvatarPacks = useMemo(() => {
+    if (catalogOff) return []
     const scopeKey = communityScopeKey({ kind: 'avatar-pack' })
     return src.communityPages[scopeKey]?.items ?? []
-  }, [src.communityPages])
+  }, [catalogOff, src.communityPages])
 
   const sections = useMemo(() => {
-    if (isSearching || kind === 'skills') return []
-    if (kind === 'all') return buildDiscoverAllSections(src, locale)
-    if (kind === 'workflow') return buildWorkflowDiscoverSections(src, locale)
-    return buildKindDiscoverSections(src, kind, locale)
-  }, [isSearching, kind, src, locale])
+    if (isSearching || kind !== 'all') return []
+    return buildDiscoverAllSections(src, locale, { omitFeatured: catalogOff })
+  }, [isSearching, kind, src, locale, catalogOff])
 
   const expandedSection = expandedSectionId
     ? (sections.find((s) => s.id === expandedSectionId) ?? null)
     : null
-
-  const kindIntro: Partial<Record<DiscoverKind, string>> = {
-    all: t('rail.discoverSubtitle'),
-    workflow: t('redesign.workflows.intro'),
-    plugins: t('kindIntro.plugins'),
-    mcp: t('kindIntro.mcp'),
-    themes: t('kindIntro.themes'),
-  }
-  const pageTitle =
-    kind === 'all'
-      ? t('v2.spaces.discover')
-      : kind === 'mcp'
-        ? t('sections.mcp')
-        : t(`page.tabs.${kind}`)
 
   return (
     <>
@@ -392,49 +482,21 @@ function DiscoverBody({
         />
       ) : kind === 'skills' ? (
         <SkillsKindPage src={src} />
-      ) : kind === 'themes' && !expandedSection ? (
-        <>
-          <MarketPageHead title={pageTitle} subtitle={kindIntro[kind]} showScope />
-          <AppearanceDiscoverView
-            communityAvatarPacks={communityAvatarPacks}
-            themesCount={sections.reduce((sum, s) => sum + s.entries.length, 0)}
-            themesContent={
-              sections.length === 0 ? (
-                <div className="ui-as-rise ui-as-int-empty">
-                  <EmptyState
-                    title={t('empty.themesTitle')}
-                    text={t('empty.themes')}
-                    action={
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => setMarketplaceTab('installed', 'themes')}
-                      >
-                        {t('themes.manageInstalled')}
-                      </Button>
-                    }
-                  />
-                </div>
-              ) : (
-                sections.map((section) => (
-                  <DiscoverSection
-                    key={section.id}
-                    section={section}
-                    kind={kind}
-                    onSeeAll={() => onExpandSection(section.id)}
-                  />
-                ))
-              )
-            }
-          />
-        </>
+      ) : kind === 'mcp' ? (
+        <McpKindPage src={src} />
+      ) : kind === 'plugins' ? (
+        <PluginsKindPage src={src} />
+      ) : kind === 'workflow' ? (
+        <WorkflowsKindPage src={src} />
+      ) : kind === 'themes' ? (
+        <AppearanceKindPage src={src} communityAvatarPacks={communityAvatarPacks} />
       ) : expandedSection ? (
         <section className="mx-dsec">
           <div className="mx-crumb-row">
             <MarketRailToggleButton />
             <button type="button" className="mx-back" onClick={() => onExpandSection(null)}>
               <Icon icon={ArrowLeft01Icon} size={14} />
-              <span>{pageTitle}</span>
+              <span>{t('v2.spaces.discover')}</span>
             </button>
           </div>
           <div className="mx-sechead" style={{ marginTop: 12 }}>
@@ -448,11 +510,7 @@ function DiscoverBody({
               </span>
             )}
           </div>
-          <DiscoverRowColumns
-            entries={expandedSection.entries}
-            tab={kind}
-            hideKind={kind !== 'all'}
-          />
+          <DiscoverRowColumns entries={expandedSection.entries} tab="all" />
           {expandedSection.hasMorePages && expandedSection.communityScope && (
             <div className="mx-loadmore">
               <Button
@@ -471,48 +529,24 @@ function DiscoverBody({
         </section>
       ) : (
         <>
-          <MarketPageHead title={pageTitle} subtitle={kindIntro[kind]} showScope />
+          <MarketPageHead
+            title={t('v2.spaces.discover')}
+            subtitle={t('rail.discoverSubtitle')}
+            showScope
+          />
+
+          {catalogOff && <LocalCatalogOffCard discover />}
 
           {sections.length === 0 ? (
             <div className="ui-as-rise ui-as-int-empty">
-              <EmptyState
-                title={
-                  kind === 'plugins'
-                    ? t('empty.pluginsTitle')
-                    : kind === 'workflow'
-                      ? t('page.tabs.workflow')
-                      : kind === 'themes'
-                        ? t('empty.themesTitle')
-                        : t('catalog.emptyTitle')
-                }
-                text={
-                  kind === 'plugins'
-                    ? t(isWeb ? 'empty.pluginsWeb' : 'empty.plugins')
-                    : kind === 'workflow'
-                      ? t('workflow.communityEmpty')
-                      : kind === 'themes'
-                        ? t('empty.themes')
-                        : t('catalog.emptyText')
-                }
-                action={
-                  kind === 'themes' ? (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => setMarketplaceTab('installed', 'themes')}
-                    >
-                      {t('themes.manageInstalled')}
-                    </Button>
-                  ) : undefined
-                }
-              />
+              <EmptyState title={t('catalog.emptyTitle')} text={t('catalog.emptyText')} />
             </div>
           ) : (
             sections.map((section) => (
               <DiscoverSection
                 key={section.id}
                 section={section}
-                kind={kind}
+                kind="all"
                 onSeeAll={() => onExpandSection(section.id)}
               />
             ))
@@ -542,7 +576,7 @@ function DiscoverSection({
     (Boolean(limit && section.entries.length > limit) || Boolean(limit && section.hasMorePages))
 
   return (
-    <section className="mx-dsec">
+    <section className="mx-dsec" style={isFeatured ? { marginTop: 22 } : undefined}>
       <div className="mx-sechead">
         <h2>{t(section.titleKey as 'sections.featured')}</h2>
         {section.showCount && section.entries.length > 0 && (
@@ -570,12 +604,7 @@ function DiscoverSection({
       {isFeatured ? (
         <FeaturedRow entries={shown} pending={section.pending} tab={kind} />
       ) : (
-        <DiscoverRowColumns
-          entries={shown}
-          pending={section.pending}
-          tab={kind}
-          hideKind={kind !== 'all'}
-        />
+        <DiscoverRowColumns entries={shown} pending={section.pending} tab={kind} />
       )}
 
       {!limit && section.hasMorePages && section.communityScope && (

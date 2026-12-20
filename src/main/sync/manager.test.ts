@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -34,7 +34,14 @@ import type { ManagedSshServer, SshCredentialSecret } from '@shared/ssh-vault'
 import { portableProjectKeyForLabel } from '../../agent-host/sync-bridge'
 import { KettuCloudSyncBackend, SyncBackendError } from './cloud-backend'
 import { decryptSyncJson, encryptSyncJson, InMemorySyncKeyStore } from './crypto'
-import { ConfigSyncManager, type LocalSyncAdapter, type SyncApplyBatch } from './manager'
+import {
+  ConfigSyncManager,
+  SyncRollbackError,
+  type LocalSyncAdapter,
+  type SyncApplyBatch,
+  type SyncApplyResult,
+  type SyncRestoreContext,
+} from './manager'
 import { SyncBackupStore } from './merge'
 import {
   applyPortableSettings,
@@ -5414,5 +5421,292 @@ describe('ConfigSyncManager end-to-end two-device sync', () => {
     expect(adapterB.commandsRoles.get('command:big')?.content).toBe('v2-oversized')
     expect(adapterB.commandsRoles.get('command:small')?.content).toBe('small-v2')
     expect(adapterB.commandsRoles.has('command:delete-me')).toBe(false)
+  })
+
+  it('propagates failed and deferred SyncApplyResult outcomes from custom adapter restoreBackupState and forwards retryItems (#7569)', async () => {
+    const dirA = await makeTempDir('kettu-rollback-7569-a-')
+    const dirB = await makeTempDir('kettu-rollback-7569-b-')
+    const vault = new FakeSyncVaultServer()
+    const adapterA = new InMemoryHostAdapter()
+    const baseB = new InMemoryHostAdapter()
+    adapterA.memories.set('global:m1', {
+      kind: 'memory',
+      layer: 'global',
+      id: 'm1',
+      title: 'M1',
+      description: 'First memory',
+      body: 'v1',
+      source: { agentId: null, sessionId: null },
+      updatedAt: 100,
+    })
+    adapterA.memories.set('global:m2', {
+      kind: 'memory',
+      layer: 'global',
+      id: 'm2',
+      title: 'M2',
+      description: 'Second memory',
+      body: 'v1',
+      source: { agentId: null, sessionId: null },
+      updatedAt: 100,
+    })
+
+    const restoreCalls: Array<SyncRestoreContext | undefined> = []
+    let nextRestoreResult: SyncApplyResult | void = undefined
+    const customAdapterB: LocalSyncAdapter = {
+      readLocalInput: () => baseB.readLocalInput(),
+      applyRemoteChanges: (batch) => baseB.applyRemoteChanges(batch),
+      restoreBackupState: async (snapshotState, context) => {
+        restoreCalls.push(context ? structuredClone(context) : undefined)
+        if (nextRestoreResult !== undefined) {
+          return nextRestoreResult
+        }
+        await baseB.restoreBackupState(snapshotState)
+      },
+    }
+
+    let clock = 1_700_000_000_000
+    const nextClock = () => (clock += 1_000)
+
+    const managerA = new ConfigSyncManager({
+      accountId: 'acc-7569-mgr',
+      deviceId: 'dev-a',
+      dataDir: dirA,
+      keyStore: new InMemorySyncKeyStore(),
+      backend: vault,
+      adapter: adapterA,
+      enabledDomains: ['memory'],
+      requireExecutableGate: false,
+      now: nextClock,
+    })
+    const managerB = new ConfigSyncManager({
+      accountId: 'acc-7569-mgr',
+      deviceId: 'dev-b',
+      dataDir: dirB,
+      keyStore: new InMemorySyncKeyStore(),
+      backend: vault,
+      adapter: customAdapterB,
+      enabledDomains: ['memory'],
+      requireExecutableGate: false,
+      now: nextClock,
+    })
+
+    const { recoveryCode } = await managerA.initializeNewKey()
+    await managerB.importRecoveryCode(recoveryCode)
+
+    expect((await managerA.sync()).status).toBe('ok')
+    expect((await managerB.sync()).status).toBe('ok')
+
+    // Device A updates m1; Device B pulls and saves a pre-sync backup snapshot.
+    adapterA.memories.set('global:m1', {
+      ...adapterA.memories.get('global:m1')!,
+      body: 'v2',
+      updatedAt: 200,
+    })
+    expect((await managerA.sync()).status).toBe('ok')
+    const pullRes = await managerB.sync()
+    expect(pullRes.status).toBe('ok')
+    expect(pullRes.backupCreated).not.toBeNull()
+    const snapshotId = pullRes.backupCreated!.id
+
+    // 1. Fully failed SyncApplyResult returned directly by a custom adapter rejects with snapshot.
+    nextRestoreResult = {
+      upserts: [
+        {
+          domain: 'memory',
+          itemId: 'global:m1',
+          status: 'failed',
+          reason: 'agent_host_unavailable',
+        },
+      ],
+    }
+    let failedErr: unknown = null
+    try {
+      await managerB.rollback(snapshotId)
+    } catch (error) {
+      failedErr = error
+    }
+    expect(failedErr).toBeInstanceOf(SyncRollbackError)
+    const errFailed = failedErr as SyncRollbackError
+    expect(errFailed.status).toBe('failed')
+    expect(errFailed.code).toBe('sync_rollback_failed')
+    expect(errFailed.snapshot?.id).toBe(snapshotId)
+    expect(errFailed.appliedCount).toBe(0)
+    expect(errFailed.failed).toEqual([
+      {
+        operation: 'upsert',
+        domain: 'memory',
+        itemId: 'global:m1',
+        status: 'failed',
+        reason: 'agent_host_unavailable',
+      },
+    ])
+    expect(errFailed.retryItems).toEqual(errFailed.failed)
+
+    // 2. Mixed SyncApplyResult distinguishes partial completion and identifies failed + deferred retries.
+    nextRestoreResult = {
+      upserts: [
+        { domain: 'memory', itemId: 'global:m1', status: 'applied' },
+        {
+          domain: 'memory',
+          itemId: 'global:m2',
+          status: 'deferred',
+          reason: 'external_memory_backend',
+        },
+      ],
+      deletes: [
+        { domain: 'memory', itemId: 'global:extra', status: 'failed', reason: 'delete_failed' },
+      ],
+    }
+    let partialErr: unknown = null
+    try {
+      await managerB.rollback(snapshotId)
+    } catch (error) {
+      partialErr = error
+    }
+    expect(partialErr).toBeInstanceOf(SyncRollbackError)
+    const errPartial = partialErr as SyncRollbackError
+    expect(errPartial.status).toBe('partial')
+    expect(errPartial.code).toBe('sync_rollback_partial')
+    expect(errPartial.snapshot?.id).toBe(snapshotId)
+    expect(errPartial.appliedCount).toBe(1)
+    expect(errPartial.applied).toEqual([
+      { operation: 'upsert', domain: 'memory', itemId: 'global:m1' },
+    ])
+    expect(errPartial.failed).toEqual([
+      {
+        operation: 'delete',
+        domain: 'memory',
+        itemId: 'global:extra',
+        status: 'failed',
+        reason: 'delete_failed',
+      },
+    ])
+    expect(errPartial.deferred).toEqual([
+      {
+        operation: 'upsert',
+        domain: 'memory',
+        itemId: 'global:m2',
+        status: 'deferred',
+        reason: 'external_memory_backend',
+      },
+    ])
+    expect(errPartial.retryItems).toEqual([...errPartial.failed, ...errPartial.deferred])
+
+    // 3. Passing retryItems forwards them into restoreBackupState context and succeeds when applied.
+    nextRestoreResult = {
+      upserts: [{ domain: 'memory', itemId: 'global:m2', status: 'applied' }],
+      deletes: [{ domain: 'memory', itemId: 'global:extra', status: 'applied' }],
+    }
+    const rolled = await managerB.rollback(snapshotId, { retryItems: errPartial.retryItems })
+    expect(rolled.id).toBe(snapshotId)
+    expect(restoreCalls[restoreCalls.length - 1]?.retryItems).toEqual(errPartial.retryItems)
+  })
+
+  it('recovers backup index on corrupt index.json and blocks sync apply without data loss on unreadable index.json (#7570)', async () => {
+    const dirA = await makeTempDir('kettu-backup-index-7570-a-')
+    const dirB = await makeTempDir('kettu-backup-index-7570-b-')
+    const vault = new FakeSyncVaultServer('kettu-cloud', { strictItemIdValidation: true })
+    const keyStoreA = new InMemorySyncKeyStore()
+    const keyStoreB = new InMemorySyncKeyStore()
+    let clock = 1_700_900_000_000
+
+    const adapterA = new InMemoryHostAdapter()
+    const adapterB = new InMemoryHostAdapter()
+
+    const managerA = new ConfigSyncManager({
+      accountId: 'acc-7570',
+      deviceId: 'dev-a',
+      dataDir: dirA,
+      backend: vault,
+      keyStore: keyStoreA,
+      adapter: adapterA,
+      enabledDomains: ['commands-roles'],
+      requireExecutableGate: false,
+      now: () => (clock += 1_000),
+    })
+    const { recoveryCode } = await managerA.initializeNewKey()
+
+    const managerB = new ConfigSyncManager({
+      accountId: 'acc-7570',
+      deviceId: 'dev-b',
+      dataDir: dirB,
+      backend: vault,
+      keyStore: keyStoreB,
+      adapter: adapterB,
+      enabledDomains: ['commands-roles'],
+      requireExecutableGate: false,
+      now: () => (clock += 1_000),
+    })
+    await managerB.importRecoveryCode(recoveryCode)
+
+    const setCommand = (content: string): void => {
+      adapterA.commandsRoles.set('command:deploy', {
+        id: 'deploy',
+        kind: 'command',
+        name: 'deploy',
+        content,
+      })
+    }
+
+    // Pull two changes onto Device B so two backups exist on disk.
+    setCommand('v1')
+    expect((await managerA.sync()).status).toBe('ok')
+    expect((await managerB.sync()).status).toBe('ok')
+
+    setCommand('v2')
+    expect((await managerA.sync()).status).toBe('ok')
+    expect((await managerB.sync()).status).toBe('ok')
+
+    const initialBackups = await managerB.listBackups()
+    expect(initialBackups.length).toBe(2)
+
+    // 1. Corrupt backups/index.json on Device B; the next pull must rebuild the index with all 3 backups.
+    const backupIndexPath = join(dirB, 'backups', 'index.json')
+    await writeFile(backupIndexPath, '{', 'utf8')
+
+    setCommand('v3')
+    expect((await managerA.sync()).status).toBe('ok')
+    const pull3 = await managerB.sync()
+    expect(pull3.status).toBe('ok')
+    expect(adapterB.commandsRoles.get('command:deploy')?.content).toBe('v3')
+    const afterCorruptBackups = await managerB.listBackups()
+    expect(afterCorruptBackups.map((b) => b.id)).toEqual([
+      pull3.backupCreated!.id,
+      ...initialBackups.map((b) => b.id),
+    ])
+
+    // 2. Replace backups/index.json with a directory (real OS EISDIR): sync must fail without advancing
+    // cursor or applying the remote change, while getStatus() still resolves and surfaces the error.
+    const validIndexBackup = await readFile(backupIndexPath, 'utf8')
+    const cursorBeforeUnreadable = (await managerB.getStatus()).cursor
+    await rm(backupIndexPath)
+    await mkdir(backupIndexPath)
+
+    setCommand('v4')
+    expect((await managerA.sync()).status).toBe('ok')
+    const failedPull = await managerB.sync()
+    expect(failedPull.status).toBe('error')
+    expect(adapterB.commandsRoles.get('command:deploy')?.content).toBe('v3')
+
+    const statusDuringFailure = await managerB.getStatus()
+    expect(statusDuringFailure.cursor).toBe(cursorBeforeUnreadable)
+    expect(statusDuringFailure.backupCount).toBe(0)
+    expect(statusDuringFailure.error).toContain('Could not read sync backup index')
+
+    // 3. Restore valid index.json: earlier backups are still intact and the deferred pull succeeds.
+    await rm(backupIndexPath, { recursive: true, force: true })
+    await writeFile(backupIndexPath, validIndexBackup, 'utf8')
+    const recoveredPull = await managerB.sync()
+    expect(recoveredPull.status).toBe('ok')
+    expect(adapterB.commandsRoles.get('command:deploy')?.content).toBe('v4')
+    expect((await managerB.listBackups()).map((b) => b.id)).toEqual([
+      recoveredPull.backupCreated!.id,
+      ...afterCorruptBackups.map((b) => b.id),
+    ])
+
+    // Earlier backup from before index corruption remains rollback-capable.
+    const secondBackup = initialBackups[0]!
+    await managerB.rollback(secondBackup.id)
+    expect(adapterB.commandsRoles.get('command:deploy')?.content).toBe('v1')
   })
 })

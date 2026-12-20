@@ -234,13 +234,18 @@
       "keywords": "kettu cloud account sign in relay anywhere push notifications web app sharing publish reports local self-hosted offline",
       "signedIn": "Signed in as {{email}}.",
       "signedOut": "Not signed in.",
-      "off": "Off. Nothing goes to Kettu’s servers: devices reach this computer over your own network, and artifacts publish to your own Cloudflare.",
+      "off": "Off. Nothing goes to Kettu’s servers but what you allow below: devices reach this computer over your own network, and artifacts publish to your own Cloudflare.",
       "offTitle": "Turn off Kettu cloud?",
       "offBody": "Everything on this computer keeps working.",
       "offSignOut": "You’ll be signed out of {{email}} on this computer.",
       "offDevices": "Your devices reach this computer only over your own network: Wi-Fi, Tailscale or SSH.",
       "offSharing": "New artifacts stop publishing to Kettu. Pages you already published stay online until you unpublish them at kettu.sh.",
       "offConfirm": "Turn off"
+    },
+    "marketplaceCatalog": {
+      "name": "Marketplace catalog",
+      "description": "Browse and install what’s published on Kettu, with no account. Requests carry no account and no id for this computer. Turn it off and the Marketplace lists only GitHub and the MCP Registry.",
+      "keywords": "marketplace catalog local mode anonymous public read-only browse install workflows themes avatar packs"
     },
     "others": {
       "name": "Other connections",
@@ -342,8 +347,8 @@
     },
     "autoSwitchAccountOnLimit": {
       "name": "Auto-switch to a same-model backup account on limit",
-      "description": "Off by default. When a plan limit is reached, automatically hands off only to a ready account on the same harness with the same model ID and posts a notice in the thread.",
-      "keywords": "plan limit quota backup account auto switch handoff relay multi-account same model retry"
+      "description": "Off by default. Before sending or when a plan limit is reached, automatically switches only to a ready account on the same harness with the same model ID if the current account is exhausted, disabled, or needs sign-in, and posts a notice in the thread.",
+      "keywords": "plan limit quota backup account auto switch handoff relay multi-account same model retry disabled revoked"
     },
     "autoArchiveFinishedBotWork": {
       "name": "Auto-archive finished Bot work sessions",
@@ -1991,7 +1996,21 @@
         "effectBoth_one": "Both the official source and {{count}} selected Model API will be enabled.",
         "effectBoth_other": "Both the official source and {{count}} selected Model APIs will be enabled."
       },
-      "submit": "Add agent"
+      "submit": "Add agent",
+      "retrySetup": "Retry setup",
+      "openCreated": "Open agent",
+      "removeCreated": "Remove agent",
+      "partialCreatedTitle": "“{{name}}” was created, but finishing setup failed",
+      "partialAddedTitle": "“{{name}}” was added, but finishing setup failed",
+      "partialCreatedHint": "Retry setup to finish only the remaining steps without creating a duplicate agent.",
+      "partialFailedProxy": "Couldn’t save proxy settings: {{error}}",
+      "partialFailedListed": "Timed out waiting for the host to list this agent: {{error}}",
+      "partialFailedProviders": "Couldn’t bind selected Model APIs: {{error}}",
+      "partialFailedOfficialDisabled": "Couldn’t turn off the official source: {{error}}",
+      "partialFailedNativeDisabled": "Couldn’t turn off CLI native models: {{error}}",
+      "partialFailedCodebuddySite": "Couldn’t set the Codebuddy site: {{error}}",
+      "partialFailedApiKey": "Couldn’t save the API key: {{error}}",
+      "removeCreatedFailed": "Couldn’t remove “{{name}}”: {{error}}"
     },
     "key": {
       "row": "API key",

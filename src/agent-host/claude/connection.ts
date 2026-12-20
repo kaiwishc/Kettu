@@ -60,6 +60,7 @@ import {
   repeatsFirstMessage,
   titleWithoutAhead,
   toolEntryId,
+  withoutAhead,
   type MapperContext,
   type MapperEffect,
   type MapperOutput,
@@ -2974,7 +2975,9 @@ export class ClaudeConnection implements AgentConnection {
       sessionId: session.id,
       blocks: content.map((block) => block.type),
     })
-    const text = blocks.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n')
+    const text = withoutAhead(
+      blocks.flatMap((block) => (block.type === 'text' ? [block.text] : [])).join('\n'),
+    )
     this.noteTitle(session, `\n${text}\n`)
     // Claude Code keeps it as the message's uuid in the transcript, where a rewind finds it.
     const uuid = randomUUID()
@@ -3161,12 +3164,16 @@ export class ClaudeConnection implements AgentConnection {
       typeof options.model === 'string' && options.model.trim() !== '' ? options.model : null
     if (wantedModel !== null) {
       const modelOption = session.config.find((o) => o.category === 'model' && o.type === 'select')
+      const resolvedModel = modelOption?.choices?.some((choice) => choice.value === wantedModel)
+        ? wantedModel
+        : (resolveListedModel(session.models, wantedModel, { allowDefault: true })?.value ?? null)
       if (
         modelOption &&
-        wantedModel !== modelOption.value &&
-        modelOption.choices?.some((choice) => choice.value === wantedModel)
+        resolvedModel !== null &&
+        resolvedModel !== modelOption.value &&
+        modelOption.choices?.some((choice) => choice.value === resolvedModel)
       ) {
-        await this.applyOption(session, OPTION_IDS.model, wantedModel)
+        await this.applyOption(session, OPTION_IDS.model, resolvedModel)
       }
     }
     signal.throwIfAborted()
@@ -3440,17 +3447,16 @@ export class ClaudeConnection implements AgentConnection {
         const effort = session.choices.effort
         if (effort !== DEFAULT_EFFORT && !levels.includes(effort)) {
           const carried = carriedEffort(levels, effort)
-          session.choices.effort = DEFAULT_EFFORT
-          if (carried !== null) {
-            try {
-              await this.applyFlags(session, { effortLevel: carried })
-              session.choices.effort = carried
-            } catch (error) {
-              this.context.hooks.log(
-                'warn',
-                `Could not carry effort ${effort}: ${errorText(error)}`,
-              )
-            }
+          try {
+            await this.applyFlags(session, { effortLevel: carried })
+            session.choices.effort = carried ?? DEFAULT_EFFORT
+          } catch (error) {
+            this.context.hooks.log(
+              'warn',
+              carried === null
+                ? `Could not clear effort ${effort}: ${errorText(error)}`
+                : `Could not carry effort ${effort}: ${errorText(error)}`,
+            )
           }
         }
         session.config = buildConfig(

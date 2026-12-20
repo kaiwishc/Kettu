@@ -3883,6 +3883,165 @@ describe('effort at its default', () => {
     const switched = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
     expect(effort(switched)).toBeUndefined()
   })
+
+  it('clears effortLevel via applyFlagSettings when switching to a model without compatible effort (#7769)', async () => {
+    const s = await setup()
+    s.sdk.settings = { ultracode: true }
+    s.sdk.init = {
+      commands: [],
+      models: [
+        {
+          value: 'default',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Default (recommended)',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'opus',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Opus 5.5',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'claude-sonnet-4-6',
+          displayName: 'Sonnet 4.6',
+          description: 'Sonnet 4.6',
+          supportsEffort: true,
+          supportedEffortLevels: ['low', 'medium', 'high', 'max'],
+        },
+        {
+          value: 'claude-haiku-4-5',
+          displayName: 'Haiku 4.5',
+          description: 'Legacy Haiku',
+          supportsEffort: false,
+        },
+        {
+          value: 'claude-medium-only',
+          displayName: 'Medium Only',
+          description: 'Starts at medium effort',
+          supportsEffort: true,
+          supportedEffortLevels: ['medium', 'high'],
+        },
+      ],
+    }
+    const flags = () =>
+      s.sdk.last.calls.filter((call) => call.method === 'applyFlagSettings').map((c) => c.args[0])
+
+    const opened = await s.connection.newSession('/repo')
+    expect(effort(opened.config)?.value).toBe('medium')
+
+    // Explicit effort on Opus 5.5 -> carry down to high on Sonnet 4.6.
+    let config = await s.connection.setConfigOption(opened.sessionId, 'effort', 'xhigh')
+    expect(effort(config)?.value).toBe('xhigh')
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-sonnet-4-6')
+    expect(effort(config)?.value).toBe('high')
+
+    // Switching to a non-effort model clears effortLevel in the CLI while preserving ultracode.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+    expect(flags()).toEqual([
+      { effortLevel: 'xhigh', ultracode: true },
+      { effortLevel: 'high', ultracode: true },
+      { effortLevel: null, ultracode: true },
+    ])
+
+    // Switching back to Opus 5.5 uses its default (medium) with no extra flag update.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
+    expect(effort(config)?.value).toBe('medium')
+    expect(flags()).toHaveLength(3)
+
+    // Switching from low to a model with no level <= low also clears effortLevel to default.
+    await s.connection.setConfigOption(opened.sessionId, 'effort', 'low')
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-medium-only')
+    expect(effort(config)?.value).toBe('high')
+    expect(flags()).toEqual([
+      { effortLevel: 'xhigh', ultracode: true },
+      { effortLevel: 'high', ultracode: true },
+      { effortLevel: null, ultracode: true },
+      { effortLevel: 'low', ultracode: true },
+      { effortLevel: null, ultracode: true },
+    ])
+
+    // Switching to a non-effort model while effort is already at default sends no redundant flags.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+    expect(flags()).toHaveLength(5)
+  })
+
+  it('keeps tracked effort when clearing effortLevel fails on model switch and retries on next switch (#7769)', async () => {
+    const warnings: string[] = []
+    const s = await setup(
+      {},
+      {},
+      {
+        hooks: {
+          traffic: () => {},
+          account: () => {},
+          ignored: () => {},
+          log: (level, message) => {
+            if (level === 'warn') warnings.push(message)
+          },
+        },
+      },
+    )
+    s.sdk.init = {
+      commands: [],
+      models: [
+        {
+          value: 'default',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Default (recommended)',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'opus',
+          resolvedModel: 'claude-opus-5-5',
+          displayName: 'Opus 5.5',
+          description: 'Opus 5.5',
+          supportsEffort: true,
+          supportedEffortLevels: ALL_LEVELS,
+        },
+        {
+          value: 'claude-haiku-4-5',
+          displayName: 'Haiku 4.5',
+          description: 'Legacy Haiku',
+          supportsEffort: false,
+        },
+      ],
+    }
+    const flags = () =>
+      s.sdk.last.calls.filter((call) => call.method === 'applyFlagSettings').map((c) => c.args[0])
+
+    const opened = await s.connection.newSession('/repo')
+    await s.connection.setConfigOption(opened.sessionId, 'effort', 'high')
+
+    s.sdk.flagError = new Error('flag rejected')
+    let config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+    expect(warnings).toContain('Could not clear effort high: flag rejected')
+
+    // Because clearing failed, CLI still holds high; switching back to Opus reflects high accurately.
+    s.sdk.flagError = null
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
+    expect(effort(config)?.value).toBe('high')
+
+    // Next switch to the non-effort model retries and clears effortLevel; returning to Opus shows default.
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'claude-haiku-4-5')
+    expect(effort(config)).toBeUndefined()
+    config = await s.connection.setConfigOption(opened.sessionId, 'model', 'opus')
+    expect(effort(config)?.value).toBe('medium')
+    expect(flags()).toEqual([
+      { effortLevel: 'high', ultracode: false },
+      { effortLevel: null, ultracode: false },
+      { effortLevel: null, ultracode: false },
+    ])
+  })
 })
 
 describe('a plugin that checks a request', () => {
@@ -7422,6 +7581,45 @@ describe('session titles', () => {
     expect(target.effects).toContainEqual({ kind: 'title', title: 'Debug port isolation' })
     expect(s.sdk.last.calls.some((call) => call.method === 'generateSessionTitle')).toBe(true)
     expect(s.sdk.last.calls.some((call) => call.method === 'renameSession')).toBe(true)
+  })
+
+  it('titles an image-only first prompt from the assistant reply without letting Kettu preambles trigger early titling (#7728)', async () => {
+    const s = await setup()
+    s.sdk.generatedTitle = 'Windows Update permission error'
+    s.sdk.script = (query) => {
+      query.running()
+      query.emit({
+        type: 'assistant',
+        message: {
+          id: 'msg_img_reply',
+          model: 'claude-sonnet-4-6',
+          content: [
+            {
+              type: 'text',
+              text: 'The screenshot shows Windows Update error 0x80070005 caused by missing permissions.',
+            },
+          ],
+        },
+        parent_tool_use_id: null,
+        uuid: 'uuid-img-reply',
+        session_id: query.sessionId,
+      })
+      query.finish()
+    }
+    const target = new Target()
+    const { sessionId } = await s.connection.newSession('/repo')
+    s.connection.register(sessionId, target)
+    await s.connection.prompt(sessionId, [
+      { type: 'text', text: '<kettu-guide>\nYou are working in Kettu.\n</kettu-guide>\n\n' },
+      { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgo=' },
+    ])
+    await vi.waitFor(() =>
+      expect(target.thread.session.title).toBe('Windows Update permission error'),
+    )
+    const genCalls = s.sdk.last.calls.filter((call) => call.method === 'generateSessionTitle')
+    expect(genCalls).toHaveLength(1)
+    expect(genCalls[0]?.args[0]).toContain('0x80070005')
+    expect(genCalls[0]?.args[0]).not.toContain('kettu-guide')
   })
 
   it('skips title generation when opened with a fixed title', async () => {

@@ -159,11 +159,13 @@ import {
   type PublishListingText,
 } from '@shared/market-publish'
 import {
+  changeEntryKey,
   GIT_GRAPH_MAX_LIMIT,
   GIT_GRAPH_MAX_SKIP,
   GITHUB_LOGIN,
   GITHUB_PULL_REQUEST_URL,
   githubReferenceOf,
+  isChangeStatus,
   isProjectNewSessionWorkspace,
   isRepositoryName,
   isValidStashOid,
@@ -171,6 +173,7 @@ import {
   isValidTagName,
   MAX_PUSH_TAGS,
   MAX_STASH_MESSAGE_LENGTH,
+  type ChangeSelection,
   type CheckRun,
   type ProjectWorktreeSettings,
   type PullRequest,
@@ -214,6 +217,7 @@ import {
 import type { ClockRequest, ClockZone } from '@shared/usage'
 import {
   isPermissionScope,
+  isRoutineReportPolicy,
   isSchedule,
   isTimeLimit,
   isKeptRunSessions,
@@ -224,10 +228,12 @@ import {
   ROUTINE_OPTION_LIMIT,
   ROUTINE_PATH_CHARS,
   ROUTINE_READ_ROOTS_LIMIT,
+  ROUTINE_REPORT_POLICIES,
   PROMPT_CHARS,
   type RoutineChanges,
   type RoutineDraft,
   type RoutineOption,
+  type RoutineReportPolicy,
 } from '@shared/routines'
 import {
   ATTACHMENT_BYTES,
@@ -239,7 +245,7 @@ import {
   THUMB_CHARS,
   sentBytes,
 } from '@shared/attachments'
-import { branchFormatProblem } from '@shared/branch-name'
+import { baseRefProblem, branchFormatProblem, MAX_BASE_REF_LENGTH } from '@shared/branch-name'
 import type { RemoteStarterRef } from '@shared/host-dispatch'
 import {
   QUEUED_COMMENTS_TEXT,
@@ -548,6 +554,9 @@ function autoFixPullRequest(value: unknown): PullRequest {
   if (typeof checksObj.state !== 'string' || !PR_CHECK_STATES.has(checksObj.state)) {
     throw invalidParams('pr.checks.state is invalid')
   }
+  if (checksObj.unknown !== undefined && typeof checksObj.unknown !== 'boolean') {
+    throw invalidParams('pr.checks.unknown must be boolean')
+  }
   if (!Array.isArray(checksObj.runs) || checksObj.runs.length > 200) {
     throw invalidParams('pr.checks.runs must be an array of at most 200 check runs')
   }
@@ -572,6 +581,7 @@ function autoFixPullRequest(value: unknown): PullRequest {
     ...(crossRepository !== undefined ? { crossRepository } : {}),
     checks: {
       state: checksObj.state as PullRequest['checks']['state'],
+      ...(checksObj.unknown === true ? { unknown: true } : {}),
       passed: nonNegInt(checksObj, 'passed'),
       failed: nonNegInt(checksObj, 'failed'),
       pending: nonNegInt(checksObj, 'pending'),
@@ -813,6 +823,29 @@ function gitPaths(o: Fields, key: string): string[] {
   return paths
 }
 
+function gitChangeEntries(o: Fields, key: string): ChangeSelection[] {
+  const value = o[key]
+  if (!Array.isArray(value) || value.length === 0 || value.length > GIT_PATHS) {
+    throw invalidParams(`${key} must be an array of 1 to ${GIT_PATHS} entries`)
+  }
+  const seen = new Set<string>()
+  return value.map((item: unknown, index) => {
+    const at = `${key}[${index}]`
+    if (!isRecord(item)) throw invalidParams(`${at} must be an object`)
+    const path = gitPath({ [`${at}.path`]: item.path }, `${at}.path`)
+    const status = item.status
+    if (!isChangeStatus(status)) {
+      throw invalidParams(`${at}.status must be a valid change status`)
+    }
+    const dedupeKey = changeEntryKey({ path, status })
+    if (seen.has(dedupeKey)) {
+      throw invalidParams(`${key} names ${path} (${status}) twice`)
+    }
+    seen.add(dedupeKey)
+    return { path, status }
+  })
+}
+
 // A remote or branch name that cannot read as an option or carry a refspec's punctuation.
 function refName(o: Fields, key: string): string {
   const value = string(o, key, ID_CHARS)
@@ -863,9 +896,8 @@ const MAX_TEMPLATE = 200
 
 /** A ref to cut a worktree from: never an option, a pathspec or anything with control chars. */
 function baseRef(o: Fields, key: string): string {
-  const value = string(o, key, 250)
-  // eslint-disable-next-line no-control-regex
-  if (value.startsWith('-') || /[\s\x00-\x1f\x7f~^:?*[\\]/.test(value)) {
+  const value = string(o, key, MAX_BASE_REF_LENGTH)
+  if (baseRefProblem(value) !== null) {
     throw invalidParams(`${key} is not a branch or commit`)
   }
   return value
@@ -1070,6 +1102,7 @@ function optionalStepInputAttachments(o: Fields): StepInputAttachment[] | undefi
       ...(item.path !== undefined ? { path: item.path } : {}),
       ...(item.mimeType !== undefined ? { mimeType: item.mimeType } : {}),
       ...(item.dataUrl !== undefined ? { dataUrl: item.dataUrl } : {}),
+      ...(item.attachmentId !== undefined ? { attachmentId: item.attachmentId } : {}),
     }
   })
 }
@@ -1569,6 +1602,13 @@ function routineReadRoots(value: unknown, platform: Platform): string[] {
   })
 }
 
+function routineReportPolicy(value: unknown): RoutineReportPolicy {
+  if (!isRoutineReportPolicy(value)) {
+    throw invalidParams(`reportPolicy must be ${ROUTINE_REPORT_POLICIES.join(', ')}`)
+  }
+  return value
+}
+
 function routineDraft(value: unknown, platform: Platform): RoutineDraft {
   const o = fields(value)
   const name = o.name === undefined ? '' : o.name
@@ -1589,6 +1629,8 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
     }
   }
   const allowSubsessions = optionalFlag(o, 'allowSubsessions')
+  const reportPolicy =
+    o.reportPolicy === undefined ? undefined : routineReportPolicy(o.reportPolicy)
   const inheritBotAgent = optionalFlag(o, 'inheritBotAgent')
   const readRoots = o.readRoots === undefined ? undefined : routineReadRoots(o.readRoots, platform)
   return {
@@ -1608,6 +1650,7 @@ function routineDraft(value: unknown, platform: Platform): RoutineDraft {
     scope: routineScope(o.scope),
     ...(permissionMode === undefined ? {} : { permissionMode }),
     ...(allowSubsessions === undefined ? {} : { allowSubsessions }),
+    ...(reportPolicy === undefined ? {} : { reportPolicy }),
     timeLimitMinutes: routineTimeLimit(o.timeLimitMinutes),
     // Clients older than the setting send none.
     keptRunSessions:
@@ -1633,6 +1676,7 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
     'scope',
     'permissionMode',
     'allowSubsessions',
+    'reportPolicy',
     'timeLimitMinutes',
     'keptRunSessions',
     'enabled',
@@ -1676,6 +1720,9 @@ function routineChanges(value: unknown, platform: Platform): RoutineChanges {
   }
   if (o.allowSubsessions !== undefined) {
     changes.allowSubsessions = flag(o, 'allowSubsessions')
+  }
+  if (o.reportPolicy !== undefined) {
+    changes.reportPolicy = routineReportPolicy(o.reportPolicy)
   }
   if (o.timeLimitMinutes !== undefined)
     changes.timeLimitMinutes = routineTimeLimit(o.timeLimitMinutes)
@@ -3462,6 +3509,8 @@ export function createValidators(platform: Platform): Validators {
       }
       return { ids: [...new Set(ids)] }
     },
+    'market.skillUsage': none,
+    'market.rollBackSkill': (params) => ({ id: string(fields(params), 'id', ID_CHARS) }),
     'market.builtinSkills': none,
     'market.skillTerminal': none,
     'market.setSkillTerminal': (params) => {
@@ -6189,7 +6238,23 @@ export function createValidators(platform: Platform): Validators {
     },
     'git.discardChanges': (params) => {
       const o = fields(params)
-      return { projectPath: absolutePath(o, 'projectPath', platform), paths: gitPaths(o, 'paths') }
+      const projectPath = absolutePath(o, 'projectPath', platform)
+      const entries = o.entries !== undefined ? gitChangeEntries(o, 'entries') : undefined
+      if (entries !== undefined) {
+        const paths = o.paths !== undefined ? gitPaths(o, 'paths') : undefined
+        if (paths !== undefined) {
+          const entryPaths = new Set(entries.map((entry) => entry.path))
+          if (paths.length !== entryPaths.size || paths.some((p) => !entryPaths.has(p))) {
+            throw invalidParams('paths must match the unique paths in entries')
+          }
+        }
+        return {
+          projectPath,
+          ...(paths !== undefined ? { paths } : {}),
+          entries,
+        }
+      }
+      return { projectPath, paths: gitPaths(o, 'paths') }
     },
     'git.stashes': project,
     'git.stashPush': (params) => {
@@ -6350,7 +6415,12 @@ export function createValidators(platform: Platform): Validators {
     },
     'media.authorize': (params) => {
       const o = fields(params)
-      return { ...mediaFile(o), ...(o.sessionId === undefined ? {} : { sessionId: sessionId(o) }) }
+      const grantSessionId = optionalString(o, 'grantSessionId', ID_CHARS)
+      return {
+        ...mediaFile(o),
+        ...(o.sessionId === undefined ? {} : { sessionId: sessionId(o) }),
+        ...(grantSessionId === undefined ? {} : { grantSessionId }),
+      }
     },
     'usage.summary': (params) => {
       const o = fields(params)
@@ -6430,25 +6500,31 @@ export function createValidators(platform: Platform): Validators {
     'files.unwatch': project,
     'files.listFolder': (params) => {
       const o = fields(params)
+      const sid = optionalString(o, 'sessionId', ID_CHARS)
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         path: relativePath(o, 'path', platform),
+        ...(sid === undefined ? {} : { sessionId: sid }),
       }
     },
     'files.stat': (params) => {
       const o = fields(params)
+      const sid = optionalString(o, 'sessionId', ID_CHARS)
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         path: relativePath(o, 'path', platform),
+        ...(sid === undefined ? {} : { sessionId: sid }),
       }
     },
     'files.read': (params) => {
       const o = fields(params)
       const asText = optionalFlag(o, 'asText')
+      const sid = optionalString(o, 'sessionId', ID_CHARS)
       return {
         projectPath: absolutePath(o, 'projectPath', platform),
         path: relativePath(o, 'path', platform),
         ...(asText === undefined ? {} : { asText }),
+        ...(sid === undefined ? {} : { sessionId: sid }),
       }
     },
     'files.search': (params) => {

@@ -13,6 +13,14 @@ import {
   takesStartMode,
 } from '@shared/agents'
 import {
+  DEFAULT_CLI_AGENTS_SETTINGS,
+  DEFAULT_CLI_SETTINGS,
+  resolveCliAgentsSettings,
+  resolveCliSettings,
+  type CliAgentsSettings,
+  type CliSettings,
+} from '@shared/cli-agents'
+import {
   DEFAULT_EXTERNAL_MCP_SETTINGS,
   EXTERNAL_MCP_PORT_MAX,
   EXTERNAL_MCP_PORT_MIN,
@@ -70,6 +78,7 @@ import {
   readSidebarPages,
   readUsageIndicators,
   LIGHT_MODEL_CHARS,
+  marketplaceCatalogEnabled,
   MAX_LINK_SITES,
   MAX_SESSION_TITLE_CONSTRAINTS_CHARS,
   NEW_SESSION_LISTS,
@@ -146,9 +155,12 @@ import type { DirectAddress } from '@shared/remote/protocol'
 import { DEVICE_NAME_CHARS, isDeviceName } from '@shared/remote/device'
 import { isRelayPin, ownRelayProblem } from '@shared/remote/own-relay'
 import {
+  BOT_ARCHIVED_WORK_RETENTION_MAX_DAYS,
+  BOT_ARCHIVED_WORK_RETENTION_MIN_DAYS,
   BOT_GLOBAL_CONCURRENT_MAX,
   BOT_GLOBAL_CONCURRENT_MIN,
   DEFAULT_BOT_GLOBAL_SETTINGS,
+  isArchivedBotWorkRetentionDays,
 } from '@shared/bots'
 import { isOwnRelayId, isRelayRoutingMode, MAX_REGIONS, relayOrigin } from '@shared/remote/relay'
 import { isTrayWidgetList, readTrayWidgets } from '@shared/tray-widgets'
@@ -175,6 +187,7 @@ import {
   validateScratchRootPath,
   type ScratchRootIssue,
 } from '../agent-host/scratch'
+import { isRetiredHarness } from '@shared/agents'
 import {
   AUTO_AGENT_HARNESSES,
   HARNESS_IDS,
@@ -886,6 +899,11 @@ const SECTION_FIELDS = {
         ? null
         : `${path} must be null or an integer between ${BOT_GLOBAL_CONCURRENT_MIN} and ${BOT_GLOBAL_CONCURRENT_MAX}`,
     allowAgentHandoff: isBoolean,
+    excludeArchivedWorkFromSearch: isBoolean,
+    archivedWorkRetentionDays: (value: unknown, path: string): string | null =>
+      isArchivedBotWorkRetentionDays(value)
+        ? null
+        : `${path} must be null or an integer between ${BOT_ARCHIVED_WORK_RETENTION_MIN_DAYS} and ${BOT_ARCHIVED_WORK_RETENTION_MAX_DAYS}`,
   },
   computerUse: {
     enabled: isBoolean,
@@ -904,7 +922,7 @@ const SECTION_FIELDS = {
     overrides: isShortcutOverrides,
     toggleWindow: isToggleWindowShortcut,
   },
-  cloud: { enabled: isBoolean },
+  cloud: { enabled: isBoolean, marketplaceCatalog: isBoolean },
   onboarding: { done: isBoolean, step: oneOf(...ONBOARDING_STEPS) },
 } as const satisfies Record<string, Record<string, Check>>
 
@@ -1084,6 +1102,30 @@ function parseDisabledGroups(raw: unknown, path: string): KettuBuiltinGroup[] | 
     }
   }
   return out
+}
+
+function checkCliAgents(value: unknown, path: string): string | null {
+  if (!isRecord(value)) return `"${path}" must be an object`
+  const extra = Object.keys(value).find((key) => key !== 'enabled')
+  if (extra) return `Unknown setting "${path}.${extra}"`
+  if (value.enabled !== undefined && typeof value.enabled !== 'boolean') {
+    return `"${path}.enabled" must be a boolean`
+  }
+  return null
+}
+
+function checkCli(value: unknown, path: string): NonNullable<SettingsPatch['cli']> | string {
+  if (!isRecord(value)) return `"${path}" must be an object`
+  const extra = Object.keys(value).find((key) => key !== 'agents')
+  if (extra) return `Unknown setting "${path}.${extra}"`
+  if (value.agents === undefined) return `"${path}" must include at least one setting`
+  const agentsProblem = checkCliAgents(value.agents, `${path}.agents`)
+  if (agentsProblem) return agentsProblem
+  const agents = value.agents as Partial<CliAgentsSettings>
+  if (agents.enabled === undefined) {
+    return `"${path}.agents" must include at least one setting`
+  }
+  return { agents: { enabled: agents.enabled } }
 }
 
 function checkMcp(value: unknown, path: string): NonNullable<SettingsPatch['mcp']> | string {
@@ -2402,6 +2444,10 @@ export function validateSettingsPatch(raw: unknown): SettingsPatch {
       const mcp = checkMcp(value, 'mcp')
       if (typeof mcp === 'string') problems.push(mcp)
       else checked.mcp = mcp
+    } else if (section === 'cli') {
+      const cli = checkCli(value, 'cli')
+      if (typeof cli === 'string') problems.push(cli)
+      else checked.cli = cli
     } else if (section === 'marketplace') {
       const marketplace = checkMarketplace(value, 'marketplace')
       if (typeof marketplace === 'string') problems.push(marketplace)
@@ -2646,6 +2692,16 @@ export function mergeSettings(
     }
     next.mcp = { kettu }
     cloned.add('mcp')
+  }
+  if (patch.cli?.agents) {
+    const baseCliAgents = resolveCliAgentsSettings(current.cli?.agents)
+    next.cli = {
+      agents: {
+        ...baseCliAgents,
+        ...patch.cli.agents,
+      },
+    }
+    cloned.add('cli')
   }
   if (patch.marketplace?.mcp) {
     const marketplace = edit('marketplace')
@@ -2937,6 +2993,7 @@ export function withFirstStart(current: SettingsFile, found: unknown): SettingsF
     (id) =>
       wanted.has(id) &&
       !AUTO_AGENT_HARNESSES.includes(id) &&
+      !isRetiredHarness(id) &&
       next.agents[id]?.enabled === undefined,
   )
   for (const id of added) next.agents[id] = { ...next.agents[id], enabled: true }
@@ -3239,6 +3296,10 @@ export function parseSettingsFile(raw: unknown): LoadedSettings {
   if (raw.mcp !== undefined) {
     if (!isRecord(raw.mcp)) problems.push('"mcp" must be an object')
     else settings.mcp = readMcp(raw.mcp)
+  }
+  if (raw.cli !== undefined) {
+    if (!isRecord(raw.cli)) problems.push('"cli" must be an object')
+    else settings.cli = readCli(raw.cli)
   }
   if (raw.marketplace !== undefined) {
     settings.marketplace = readMarketplace(raw.marketplace, problems)
@@ -3626,6 +3687,16 @@ function readExternalMcp(raw: unknown): ExternalMcpSettings {
   }
 }
 
+function readCli(raw: Record<string, unknown>): CliSettings {
+  const agents = isRecord(raw.agents) ? raw.agents : {}
+  return {
+    agents: {
+      enabled:
+        typeof agents.enabled === 'boolean' ? agents.enabled : DEFAULT_CLI_AGENTS_SETTINGS.enabled,
+    },
+  }
+}
+
 function readMcp(raw: Record<string, unknown>): SettingsFile['mcp'] {
   const kettu = isRecord(raw.kettu) ? raw.kettu : {}
   const off = readAgentIds(Array.isArray(kettu.off) ? kettu.off : [])
@@ -3745,6 +3816,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     agentProxies: structuredClone(settings.agentProxies),
     git: { ...settings.git },
     mcp: structuredClone(settings.mcp),
+    cli: resolveCliSettings(settings.cli ?? DEFAULT_CLI_SETTINGS),
     marketplace: structuredClone(settings.marketplace),
     startModes: { ...settings.startModes },
     idleSessions: { ...settings.idleSessions },
@@ -3777,6 +3849,7 @@ export function hostSettings(settings: SettingsFile, systemLocale: Locale): Host
     defaultAgent: settings.general.defaultAgent,
     computerUse: structuredClone(settings.computerUse),
     downloadService: settings.cloud.enabled && settings.updates.source === 'auto',
+    marketplaceCatalog: marketplaceCatalogEnabled(settings.cloud),
     autoUpdateSafeExtensions: settings.updates.autoUpdateSafeExtensions !== false,
   }
 }
@@ -3803,6 +3876,7 @@ const HOST_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   'agentProxies',
   'git',
   'mcp',
+  'cli',
   'marketplace',
   'startModes',
   'idleSessions',

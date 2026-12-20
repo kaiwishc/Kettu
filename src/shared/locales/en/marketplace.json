@@ -397,7 +397,7 @@
     "publisherLabel": "Publisher",
     "sortLabel": "Sort",
     "scenariosLabel": "Filter Skills by scenario",
-    "allSkillsHeading": "All skills",
+    "allSkillsHeading": "All Skills",
     "showMore": "Show {{count}} more",
     "sort": {
       "popular": "Popular",
@@ -406,17 +406,27 @@
     },
     "scenarios": {
       "all": "All",
-      "docs": "Docs & office",
-      "frontend": "Frontend & design",
-      "backend": "Backend & cloud",
+      "docs": "Documents",
+      "frontend": "Design",
+      "backend": "Backend",
       "mobile": "Mobile",
       "dev": "Dev craft",
       "security": "Security"
     }
   },
+  "mcpPage": {
+    "categoriesLabel": "Filter MCP servers by category",
+    "categories": {
+      "development": "Development",
+      "design": "Design",
+      "data": "Docs and data",
+      "productivity": "Productivity",
+      "bots": "Bots and alerts"
+    }
+  },
   "kindIntro": {
     "plugins": "Extensions that add channels, tools, and integrations across all your agents.",
-    "mcp": "Servers that connect your agents to tools, databases, and external services.",
+    "mcp": "Tools, data and services for your agents. Kettu runs each server once, keeps its keys in the Keychain and shares it with every agent.",
     "themes": "Themes and Bot avatar packs for customizing Kettu’s look."
   },
   "notes": {
@@ -1128,7 +1138,6 @@
   "community": {
     "skillNote": "Kettu downloads it from the Kettu Marketplace, checks every file, keeps it on this computer and hands it to these agents when a session starts.",
     "signedOut": "Sign in to Kettu to see what the community published.",
-    "servicesOff": "Turn on Kettu’s services to see what the community published.",
     "signIn": "Sign in",
     "openAgain": "Open again",
     "openAccount": "Account settings",
@@ -2511,7 +2520,7 @@
       "keysCount": "{{set}} of {{total}} set",
       "changeKeys": "Change keys",
       "versionLabel": "Version {{version}}",
-      "fromRegistry": "From the official MCP Registry",
+      "fromRegistry": "From MCP Registry",
       "fromKettu": "From Kettu Marketplace",
       "viewInDiscover": "View in Discover",
       "uninstallDesc": "Removes it from every agent on {{computer}}",
@@ -2709,6 +2718,22 @@
   },
   "themes": {
     "inUse": "In use",
+    "gallery": {
+      "modeFilterLabel": "Filter themes by appearance mode",
+      "filterBoth": "Light and dark",
+      "filterLight": "Light",
+      "filterDark": "Dark",
+      "builtInFact": "built in",
+      "lightOnly": "light only",
+      "darkOnly": "dark only",
+      "lightAndDarkFact": "light and dark",
+      "makeTitle": "Make your own",
+      "makeDesc": "From a photo, a few colors or a sentence.",
+      "newTheme": "New theme",
+      "startsPrivate": "Starts private",
+      "makeAction": "Make a theme",
+      "makePrompt": "Help me create a new Kettu theme from scratch. Ask whether I want to start from a photo, a few colors, or a mood, then create a private theme package and install it so I can try it."
+    },
     "use": "Use",
     "installAndUse": "Install & use",
     "reinstall": "Reinstall",
@@ -2717,7 +2742,7 @@
     "customizeMix": "Mix & manage",
     "viewListing": "View listing",
     "openPlugin": "Open plugin",
-    "installFromFile": "Install from file...",
+    "installFromFile": "Install from file",
     "installFileOption": "Theme file (.zip, .json)...",
     "installFolderOption": "Theme folder...",
     "fromMarketplace": "Marketplace",
@@ -2728,7 +2753,7 @@
       "dark": "Dark only"
     },
     "whatItIncludes": "What it includes",
-    "cloudOffNote": "Kettu cloud services are off. Installed themes keep working, and you can install themes from files or folders.",
+    "cloudOffNote": "Kettu’s catalog is off in Local mode. Installed themes keep working, and you can install themes from files or folders.",
     "loadFailedMarker": "Theme failed to load",
     "loadFailedAttentionNote": "Kettu switched to its built-in theme. Open Themes to recover or reinstall.",
     "installFailed": "Could not install {{name}}: {{reason}}.",
@@ -3144,7 +3169,7 @@
     "checking": "Checking…",
     "check": "Check for updates",
     "checkUpdates": "Check updates",
-    "cloudOff": "Cloud services are turned off in Settings.",
+    "cloudOff": "Kettu’s catalog is off in Local mode.",
     "notFromMarketplace": "Installed locally — updates are managed outside Kettu Marketplace.",
     "upToDate": "{{name}} is up to date.",
     "found": "An update is available for {{name}}.",
@@ -3538,7 +3563,97 @@
     "importFromAgentsAction": "Import from your agents",
     "emptyBody": "What you install here works in every agent on this computer — your agents share one copy.",
     "pluginAsksNewPermissions": "{{version}} asks for new permissions.",
-    "noMatchingItems": "No installed items match “{{query}}”."
+    "noMatchingItems": "No installed items match “{{query}}”.",
+    "onThisComputerShort": "{{count}} on this computer",
+    "onComputerShort": "{{count}} on {{host}}",
+    "tabsLabel": "Installed categories",
+    "tabs": {
+      "overview": "Overview",
+      "plugins": "Plugins",
+      "mcp": "MCP servers",
+      "skills": "Skills",
+      "workflows": "Workflows",
+      "appearance": "Appearance"
+    },
+    "byKind": "By kind",
+    "kindStatus": {
+      "onCount": "{{count}} on",
+      "allOn": "All on",
+      "allOff": "All off",
+      "bothOn": "Both on",
+      "noneInstalled": "None installed",
+      "unusedCount": "{{count}} unused",
+      "updateCount_one": "{{count}} update",
+      "updateCount_other": "{{count}} updates",
+      "needsReviewNamed": "{{name}} needs review",
+      "needsSignInNamed": "{{name}} needs sign-in",
+      "needsSetupNamed": "{{name}} needs setup",
+      "needsAttentionNamed": "{{name}} needs attention",
+      "needsAttentionCount_one": "{{count}} needs attention",
+      "needsAttentionCount_other": "{{count}} need attention",
+      "themeInUse": "{{name}} in use",
+      "avatarPacksCount_one": "{{count}} avatar pack",
+      "avatarPacksCount_other": "{{count}} avatar packs"
+    },
+    "importCard": {
+      "title": "In your agents",
+      "foundIn": "Found in {{agents}}.",
+      "foundGeneric": "Found in your agents on this computer."
+    },
+    "mcpTab": {
+      "searchPlaceholder": "Search your MCP servers",
+      "addServer": "Add a server",
+      "footerNote": "Kettu runs each server once and shares it with every agent. Keys stay in the Keychain.",
+      "emptyTitle": "No MCP servers installed",
+      "emptyBody": "Install an MCP server from Discover or add one by URL or command."
+    },
+    "pluginsTab": {
+      "searchPlaceholder": "Search your plugins",
+      "emptyTitle": "No plugins installed",
+      "emptyBody": "Install a plugin from Discover or add one from GitHub or a local folder."
+    },
+    "workflowsTab": {
+      "searchPlaceholder": "Search your workflows",
+      "emptyTitle": "No workflows installed",
+      "emptyBody": "Install a workflow from Discover or create one in your workspace."
+    },
+    "skillsTab": {
+      "searchPlaceholder": "Search your Skills",
+      "publisherLabel": "Publisher",
+      "groupByLabel": "Group by",
+      "groupBy": {
+        "use": "Use",
+        "publisher": "Publisher",
+        "none": "None"
+      },
+      "otherGroup": "Other",
+      "you": "You",
+      "publishedBadge": "Published",
+      "unusedHintLead_one": "{{count}} hasn’t been used in 30 days.",
+      "unusedHintLead_other": "{{count}} haven’t been used in 30 days.",
+      "unusedHintBody": "Turning them off keeps agents’ context small.",
+      "showThem": "Show them",
+      "notUsedIn30Days": "Not used in 30 days",
+      "turnAllOff": "Turn all {{count}} off",
+      "turnedAllOff_one": "Turned {{count}} Skill off",
+      "turnedAllOff_other": "Turned {{count}} Skills off",
+      "turnedAllOn_one": "Turned {{count}} Skill on",
+      "turnedAllOn_other": "Turned {{count}} Skills on",
+      "offNote": "A Skill that is off stays installed. Agents stop reading it until you turn it on again.",
+      "today": "Today",
+      "yesterday": "Yesterday",
+      "notUsedYet": "Not used yet",
+      "offSince": "Off since {{date}}",
+      "groupStatus": {
+        "updating": "{{count}} updating",
+        "offCount": "{{count}} off",
+        "allOn": "All on",
+        "allOff": "All off"
+      },
+      "emptyTitle": "No Skills installed",
+      "emptyBody": "Install a Skill from Discover or add one from GitHub or a local folder.",
+      "emptyUnused": "Every tracked Skill has been used in the last 30 days."
+    }
   },
   "builtinPage": {
     "title": "Kettu tools",
@@ -4019,8 +4134,6 @@
     "searchPlaceholder": "Search",
     "openSections": "Show Marketplace sections",
     "closeSections": "Close Marketplace sections",
-    "signInCardTitle": "Share what you make",
-    "signInCardBody": "Sign in to publish Skills, plugins, workflows and themes.",
     "discoverSubtitle": "Install once, and every agent on this computer can use it.",
     "clearKindFilter": "Show all installed items"
   },
@@ -4033,6 +4146,47 @@
     "upToDateChecked": "Everything is up to date · checked {{time}}",
     "asksForMore": "Asks for more",
     "autoUpdateNote": "Updates that change nothing you approved install on their own. Change this in",
-    "settingsUpdatesLink": "Settings › Updates"
+    "settingsUpdatesLink": "Settings › Updates",
+    "recentHeading": "Updated in the last 7 days",
+    "rollBack": "Roll back",
+    "rolledBack": "Rolled back {{name}} to {{version}}",
+    "rolledBackSimple": "Rolled back {{name}}",
+    "onItsOwnWhen": "on its own, {{when}}",
+    "today": "today",
+    "yesterday": "yesterday"
+  },
+  "localCatalog": {
+    "title": "Kettu’s catalog is off in Local mode",
+    "body": "Workflows, Bot avatar packs and anything else published on Kettu come from Kettu’s catalog.",
+    "bodyDiscover": "Workflows, Bot avatar packs and anything else published on Kettu come from Kettu’s catalog. Skills from GitHub and MCP servers from the MCP Registry are below as usual.",
+    "privacy": "Read-only. It needs no account and sends nothing that identifies you or this computer.",
+    "turnOn": "Turn on"
+  },
+  "yourListings": {
+    "signedOutSubtitle": "Share a Skill, plugin, workflow, theme or avatar pack under your own name.",
+    "accountCardTitle": "Publishing uses your Kettu account",
+    "accountCardBody": "The same account as at the bottom of the sidebar. Browsing and installing never need it.",
+    "signingInTitle": "Continue in your browser",
+    "signingInBody": "kettu.sh is open there. When you’re signed in, the sidebar and this page update together.",
+    "howTitle": "How publishing works",
+    "step1Title": "Pick what to share",
+    "step1Body": "A folder, a .zip, a GitHub repo, or a Skill or theme you made on this computer.",
+    "step2Title": "Kettu checks it first",
+    "step2Body": "You see what it contains and what it asks for before anything uploads.",
+    "step3Title": "Choose who gets it",
+    "step3Body": "Everyone, after a short review, or only you, on your own computers.",
+    "signedInJustNow": "signed in just now",
+    "madeOnThisComputer": "Made on this computer",
+    "notPublishedYet": "Not published yet",
+    "anythingElseNote": "Anything else: Publish takes a folder, a .zip or a GitHub repo.",
+    "kindSkill": "Skill",
+    "kindTheme": "Theme",
+    "kindWorkflow": "Workflow",
+    "kindPlugin": "Plugin",
+    "youMadeIt": "you made it",
+    "madeInThemeHome": "made in Theme Home",
+    "usedAt": "used {{when}}",
+    "todayLower": "today",
+    "yesterdayLower": "yesterday"
   }
 }

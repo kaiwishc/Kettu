@@ -881,11 +881,12 @@ describe('readAgyContextBreakdown', () => {
     expect(await readAgyContextBreakdown(ownRowId, home, DEFAULT_AGY_APP_DATA_DIR, 1000)).toBeNull()
   })
 
-  it('scans agy skill directories including cwd/home .gemini/config/skills, .agent/skills, and builtin skills', async () => {
+  it('scans agy skill directories including cwd/home .gemini/config/skills, .agent/skills, explicit geminiDir, and builtin skills', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-agy-skills-'))
     tempDirs.push(root)
     const cwd = path.join(root, 'repo')
     const home = path.join(root, 'home')
+    const geminiDir = path.join(root, 'custom-gemini')
 
     const fixtures = [
       { dir: path.join(cwd, '.agents', 'skills', 'cwd-agents'), name: 'cwd-agents' },
@@ -894,6 +895,11 @@ describe('readAgyContextBreakdown', () => {
       {
         dir: path.join(cwd, '.gemini', 'config', 'skills', 'cwd-gemini-config'),
         name: 'cwd-gemini-config',
+      },
+      { dir: path.join(geminiDir, 'skills', 'custom-gemini-skill'), name: 'custom-gemini-skill' },
+      {
+        dir: path.join(geminiDir, 'config', 'skills', 'custom-gemini-config'),
+        name: 'custom-gemini-config',
       },
       { dir: path.join(home, '.agents', 'skills', 'home-agents'), name: 'home-agents' },
       { dir: path.join(home, '.agent', 'skills', 'home-agent'), name: 'home-agent' },
@@ -928,13 +934,29 @@ describe('readAgyContextBreakdown', () => {
       '---\nname: should-skip\ndescription: Hidden\n---\nBody',
     )
 
-    const entries = await scanAgySkillsOnDisk(cwd, home)
-    expect(entries.map((entry) => entry.name)).toEqual([
+    const withoutGeminiDir = await scanAgySkillsOnDisk(cwd, home)
+    expect(withoutGeminiDir.map((entry) => entry.name)).toEqual([
       'cwd-agents',
       'dir-fallback',
       'cwd-agent',
       'cwd-gemini',
       'cwd-gemini-config',
+      'home-agents',
+      'home-agent',
+      'home-gemini',
+      'home-gemini-config',
+      'builtin-skill',
+    ])
+
+    const withGeminiDir = await scanAgySkillsOnDisk(cwd, home, geminiDir)
+    expect(withGeminiDir.map((entry) => entry.name)).toEqual([
+      'cwd-agents',
+      'dir-fallback',
+      'cwd-agent',
+      'cwd-gemini',
+      'cwd-gemini-config',
+      'custom-gemini-skill',
+      'custom-gemini-config',
       'home-agents',
       'home-agent',
       'home-gemini',

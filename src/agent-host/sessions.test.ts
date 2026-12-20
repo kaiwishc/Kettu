@@ -154,6 +154,7 @@ function manager(
     botWorkSuperseded?: SessionManagerDeps['botWorkSuperseded']
     botWorkReportsTo?: SessionManagerDeps['botWorkReportsTo']
     botWorkPermissionRequested?: SessionManagerDeps['botWorkPermissionRequested']
+    onBotWorkActivity?: SessionManagerDeps['onBotWorkActivity']
     botMainReportedWorkSessions?: SessionManagerDeps['botMainReportedWorkSessions']
     botPaused?: SessionManagerDeps['botPaused']
     agentInbox?: SessionManagerDeps['agentInbox']
@@ -247,6 +248,7 @@ function manager(
     ...(extra.botWorkPermissionRequested
       ? { botWorkPermissionRequested: extra.botWorkPermissionRequested }
       : {}),
+    ...(extra.onBotWorkActivity ? { onBotWorkActivity: extra.onBotWorkActivity } : {}),
     ...(extra.botMainReportedWorkSessions
       ? { botMainReportedWorkSessions: extra.botMainReportedWorkSessions }
       : {}),
@@ -5928,6 +5930,182 @@ describe('agent-started turns and empty turn_end deduplication', () => {
     } finally {
       connection.close()
     }
+  })
+
+  it('tracks live bot_work activity, active foreground tools, post-reply state, and waitingBackground via workActivity and onBotWorkActivity (#7708)', async () => {
+    const harness = fakeAgentHarness()
+    let finishPrompt!: (res: { stopReason: StopReason; tokens: null; models: [] }) => void
+    let acpId = ''
+    const rt = harness.agents.runtime()
+    rt.connection.newSession = (async () => {
+      acpId = 'acp-bot-work-7708'
+      return {
+        sessionId: acpId,
+        config: [
+          {
+            id: 'mode',
+            name: 'Mode',
+            category: 'mode',
+            type: 'select',
+            value: 'bypassPermissions',
+            choices: [{ value: 'bypassPermissions', name: 'Bypass' }],
+          },
+        ],
+      }
+    }) as typeof rt.connection.newSession
+    rt.connection.prompt = () =>
+      new Promise((resolve) => {
+        finishPrompt = resolve
+      })
+
+    const activityEvents: Array<{ sessionId: string; kind: 'activity' | 'state' }> = []
+    const { sessions } = manager(
+      {},
+      {
+        agents: harness.agents,
+        onBotWorkActivity: (sessionId, kind) => {
+          activityEvents.push({ sessionId, kind })
+        },
+      },
+    )
+    await sessions.load()
+
+    const work = await sessions.createBotWorkSession({
+      projectPath: '/repo',
+      agentId: 'claude-code',
+      model: null,
+      prompt: 'Fix issue and verify',
+      title: 'Fix #7708',
+      level: 'full',
+      worktree: false,
+      bot: {
+        botId: 'bot-1',
+        botName: 'Ops',
+        botHandle: 'ops',
+        role: 'work',
+        requestId: 'req-7708',
+      },
+    })
+
+    await vi.waitFor(() => expect(harness.targets.has(acpId)).toBe(true))
+    await vi.waitFor(() => expect(typeof finishPrompt).toBe('function'))
+    await vi.waitFor(() => expect(sessions.workActivity(work.sessionId)?.running).toBe(true))
+    const target = harness.targets.get(acpId)!
+
+    // 1. Active foreground tool call marks hasActiveForegroundTool=true and suppresses hasFinalReply.
+    target.apply({
+      patches: [
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'agent',
+            id: 'a1',
+            markdown: 'Running build now.',
+            attachments: [],
+            streaming: false,
+          },
+        },
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'tool',
+            id: 't:build',
+            title: 'pnpm build',
+            toolKind: 'execute',
+            status: 'in_progress',
+            content: [],
+            locations: [],
+            permission: null,
+            permissionResult: null,
+          },
+        },
+      ],
+      effects: [],
+    })
+    expect(sessions.workActivity(work.sessionId)).toMatchObject({
+      running: true,
+      hasActiveForegroundTool: true,
+      hasFinalReply: false,
+      waitingBackground: false,
+    })
+    expect(
+      activityEvents.some((e) => e.sessionId === work.sessionId && e.kind === 'activity'),
+    ).toBe(true)
+
+    // 2. Foreground tool finishes, final reply is emitted, and a lingering non-daemon task keeps waitingBackground=true.
+    target.apply({
+      patches: [
+        { op: 'entry.update', id: 't:build', changes: { status: 'completed' } },
+        {
+          op: 'entry.add',
+          entry: {
+            kind: 'agent',
+            id: 'a2',
+            markdown: 'Build succeeded and fix is ready.',
+            attachments: [],
+            streaming: false,
+          },
+        },
+      ],
+      effects: [
+        {
+          kind: 'tasks',
+          tasks: [
+            {
+              id: 'bg-1',
+              kind: 'shell',
+              title: 'Lingering watcher',
+              status: 'running',
+              startedAt: Date.now(),
+              endedAt: null,
+              summary: null,
+              entryId: 't:bg-1',
+            },
+          ],
+        },
+        { kind: 'waitingBackground', waiting: true },
+      ],
+    })
+    expect(sessions.workActivity(work.sessionId)).toMatchObject({
+      running: true,
+      hasActiveForegroundTool: false,
+      hasFinalReply: true,
+      hasBlockingWait: false,
+      waitingBackground: true,
+      lingeringBackgroundTasks: ['Lingering watcher'],
+    })
+
+    // 3. State-only waitingBackground/tasks refresh reports kind='state' (never resets stall suppression).
+    const beforeCount = activityEvents.length
+    target.apply({
+      patches: [],
+      effects: [
+        {
+          kind: 'tasks',
+          tasks: [
+            {
+              id: 'bg-1',
+              kind: 'shell',
+              title: 'Lingering watcher',
+              status: 'running',
+              startedAt: Date.now(),
+              endedAt: null,
+              summary: null,
+              entryId: 't:bg-1',
+            },
+          ],
+        },
+      ],
+    })
+    expect(activityEvents.slice(beforeCount)).toEqual([
+      { sessionId: work.sessionId, kind: 'state' },
+    ])
+
+    // 4. Once turn ends, workActivity reports running=false.
+    finishPrompt({ stopReason: 'end_turn', tokens: null, models: [] })
+    await vi.waitFor(() => expect(sessions.summary(work.sessionId).status).toBe('ready'))
+    expect(sessions.workActivity(work.sessionId)?.running).toBe(false)
+    await sessions.flush()
   })
 
   it('does not mark a completed normal Claude Code reply as turn_failed when result falsely sets is_error, while still showing genuine errors (#7739)', async () => {
@@ -12796,10 +12974,13 @@ describe('SessionManager remote Bot work scope and metadata (#3112)', () => {
 
 describe('Antigravity built-in plan and hidden-marker next-message route (#3185)', () => {
   const savedEnv = process.env.KETTU_AGY_SUGGEST
+  const savedCodexEnv = process.env.KETTU_CODEX_SUGGEST
 
   afterEach(() => {
     if (savedEnv === undefined) delete process.env.KETTU_AGY_SUGGEST
     else process.env.KETTU_AGY_SUGGEST = savedEnv
+    if (savedCodexEnv === undefined) delete process.env.KETTU_CODEX_SUGGEST
+    else process.env.KETTU_CODEX_SUGGEST = savedCodexEnv
   })
 
   function agyHarness(options: {
@@ -13460,6 +13641,7 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
   })
 
   it('defers Codex next-message sampling on background bot_work wakeups in bot_main until shown in front (#5497)', async () => {
+    process.env.KETTU_CODEX_SUGGEST = 'fork'
     const ws = path.join(dir, 'bot-codex-bg')
     await mkdir(ws, { recursive: true })
     const samples: (string | null | undefined)[] = []
@@ -13843,6 +14025,7 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
   })
 
   it('requests lightweight suggestion forks for Codex and Pi without mutating parent session config', async () => {
+    process.env.KETTU_CODEX_SUGGEST = 'fork'
     const repo = path.join(dir, 'repo-lightweight-suggest-fork')
     await mkdir(repo, { recursive: true })
 
@@ -14088,6 +14271,438 @@ describe('Antigravity built-in plan and hidden-marker next-message route (#3185)
         { sessionId: 'codex-main', expectedTurnId: 'codex-turn-2' },
       ])
     })
+  })
+
+  it('defaults Codex to zero-extra-request marker suggestions, pins route across resumes, honors KETTU_CODEX_SUGGEST=fork|off, suppresses collaboration plan mode, and sanitizes persisted threads (#7560)', async () => {
+    delete process.env.KETTU_CODEX_SUGGEST
+    const repo = path.join(dir, 'repo-codex-marker')
+    await mkdir(repo, { recursive: true })
+
+    function codexHarness(
+      options: {
+        kettuMcp?: boolean
+        collaborationMode?: 'default' | 'plan'
+        promptSuggestions?: boolean
+        failResume?: () => boolean
+        promptResults?: Array<{
+          stopReason?: StopReason
+          markerSuggestion?: { text: string | null; status: 'hit' | 'miss' | 'malformed' }
+          turnId?: string
+        }>
+        threads?: NonNullable<Parameters<typeof manager>[1]>['threads']
+        preSeed?: SessionRecord[]
+      } = {},
+    ) {
+      const mcpCalls: Array<{ kind: 'servers' | 'guide'; suggests: unknown; plan: unknown }> = []
+      const newSessionOptions: SessionOptions[] = []
+      const resumeSessionOptions: SessionOptions[] = []
+      const sampleCalls: Array<{ sessionId: string; expectedTurnId: string | null | undefined }> =
+        []
+      const diagLogs: string[] = []
+      let nextThread = 0
+      let promptIndex = 0
+
+      const buildConfig = (): ConfigOption[] => [
+        {
+          id: 'mode',
+          name: 'Mode',
+          category: 'mode',
+          type: 'select',
+          value: 'agent-full-access',
+          choices: [{ value: 'agent-full-access', name: 'Full access' }],
+        },
+        {
+          id: 'collaboration_mode',
+          name: 'Collaboration',
+          category: 'other',
+          type: 'select',
+          value: options.collaborationMode ?? 'default',
+          choices: [
+            { value: 'default', name: 'Default' },
+            { value: 'plan', name: 'Plan' },
+          ],
+        },
+      ]
+
+      const connection = {
+        isClosed: false,
+        closed: new Promise<void>(() => {}),
+        ownInstructions: true,
+        register: () => {},
+        unregister: () => {},
+        reopen: () => {},
+        newSession: async (_cwd: string, opts: SessionOptions = {}) => {
+          newSessionOptions.push(opts)
+          return { sessionId: `codex-thr-${++nextThread}`, config: buildConfig() }
+        },
+        resumeSession: async (id: string, _cwd: string, opts: SessionOptions = {}) => {
+          resumeSessionOptions.push(opts)
+          if (options.failResume?.()) {
+            throw new AgentRequestError('agent_error', 'thread not found', -32002)
+          }
+          return { sessionId: id, config: buildConfig() }
+        },
+        loadSession: async (_id: string, _cwd: string, opts: SessionOptions = {}) => {
+          resumeSessionOptions.push(opts)
+          return { config: buildConfig() }
+        },
+        closeSession: async () => {},
+        sampleNextMessage: vi.fn(
+          async (
+            sessionId: string,
+            _prompt: string,
+            _signal: AbortSignal,
+            expectedTurnId?: string | null,
+          ) => {
+            sampleCalls.push({ sessionId, expectedTurnId })
+            return { text: 'Sample fallback suggestion', sourceTurnId: expectedTurnId ?? 't-1' }
+          },
+        ),
+        prompt: async () => {
+          const current = promptIndex++
+          const next = options.promptResults?.[current] ?? {}
+          return {
+            stopReason: next.stopReason ?? ('end_turn' as StopReason),
+            tokens: null,
+            models: [],
+            turnId: next.turnId ?? `turn-${current + 1}`,
+            ...(next.markerSuggestion ? { markerSuggestion: next.markerSuggestion } : {}),
+          }
+        },
+        cancel: async () => {},
+        setConfigOption: async () => buildConfig(),
+      }
+      const runtime = {
+        agentId: 'codex' as const,
+        kettu: options.kettuMcp !== false,
+        init: {
+          version: '0.175.0',
+          capabilities: {
+            mcpHttp: true,
+            resumeSession: true,
+            loadSession: true,
+            forkSession: true,
+            closeSession: true,
+            prompt: { image: false, audio: false, embeddedContext: false },
+          },
+        },
+        connection,
+      }
+      const agents = {
+        has: () => true,
+        isDisabled: () => false,
+        assertEnabled: () => {},
+        name: () => 'Codex',
+        runningConfig: () => null,
+        environmentConfig: () => null,
+        sessionsChanged: () => {},
+        restoreConfig: (_id: string, config: unknown[]) => config,
+        status: () => ({ capabilities: runtime.init.capabilities, limits: [] }),
+        whileOpening: (_id: string, p: Promise<unknown>) => p,
+        signedIn: () => {},
+        authRequired: () => {},
+        offersFullAccess: () => true,
+        hasContext: () => false,
+        refreshLimits: async () => {},
+        runtime: () => runtime,
+        ensureReady: async () => runtime,
+      }
+      const mcp = {
+        servers: (
+          _sid: string,
+          _rec: SessionRecord,
+          _conn: unknown,
+          suggests: unknown,
+          plan?: boolean,
+        ) => {
+          mcpCalls.push({ kind: 'servers', suggests, plan })
+          return [
+            {
+              type: 'http' as const,
+              name: 'kettu',
+              url: 'http://127.0.0.1:9999/mcp',
+              headers: [],
+              prompt: `prompt:${String(suggests)}:${String(plan)}`,
+            },
+          ]
+        },
+        library: async () => [],
+        detached: () => {},
+        turnEnded: () => {},
+        guide: (_id: string, suggests: unknown, plan?: boolean) => {
+          mcpCalls.push({ kind: 'guide', suggests, plan })
+          return `guide:${String(suggests)}:${String(plan)}`
+        },
+      }
+      const diag = new Diagnostics()
+      const origLog = diag.log.bind(diag)
+      diag.log = (level, message) => {
+        diagLogs.push(message)
+        origLog(level, message)
+      }
+      const hostSettings = { promptSuggestions: options.promptSuggestions ?? true }
+      const { sessions, file } = manager(
+        {},
+        {
+          agents,
+          mcp,
+          settings: hostSettings,
+          diagnostics: diag,
+          ...(options.threads ? { threads: options.threads } : {}),
+        },
+      )
+      return {
+        sessions,
+        file,
+        mcpCalls,
+        newSessionOptions,
+        resumeSessionOptions,
+        sampleCalls,
+        diagLogs,
+        hostSettings,
+        promptCount: () => promptIndex,
+        preSeed: async () => {
+          if (!options.preSeed) return
+          file.save({ version: 1, sessions: options.preSeed })
+          await file.flush()
+        },
+      }
+    }
+
+    // 1. Default route uses marker with zero sampleNextMessage calls, pins 'marker', and logs content-free metrics.
+    const secretSuggestion = 'Deploy codex-secret-pipeline now'
+    const markerRun = codexHarness({
+      promptResults: [
+        { markerSuggestion: { text: secretSuggestion, status: 'hit' } },
+        { markerSuggestion: { text: null, status: 'miss' } },
+        { markerSuggestion: { text: null, status: 'malformed' } },
+      ],
+    })
+    await markerRun.sessions.load()
+    const created = await markerRun.sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Implement feature' }],
+    })
+    await vi.waitFor(async () =>
+      expect((await markerRun.sessions.snapshot(created.id)).session.suggestion).toBe(
+        secretSuggestion,
+      ),
+    )
+    expect(markerRun.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'marker', plan: true })
+    expect(markerRun.newSessionOptions[0]?.codexSuggestRoute).toBe('marker')
+    expect(markerRun.newSessionOptions[0]?.suggestMarkerPrompt).toBeUndefined()
+    expect(markerRun.sampleCalls).toHaveLength(0)
+    expect(markerRun.sessions.markerSuggestionCounts).toEqual({ hit: 1, miss: 0, malformed: 0 })
+
+    // Missing marker silently leaves suggestion empty without falling back to sampleNextMessage.
+    await markerRun.sessions.queue(created.id, [{ type: 'text', text: 'Second turn' }])
+    await vi.waitFor(() => expect(markerRun.sessions.markerSuggestionCounts.miss).toBe(1))
+    expect((await markerRun.sessions.snapshot(created.id)).session.suggestion).toBeNull()
+    expect(markerRun.sampleCalls).toHaveLength(0)
+
+    // Malformed marker silently leaves suggestion empty.
+    await markerRun.sessions.queue(created.id, [{ type: 'text', text: 'Third turn' }])
+    await vi.waitFor(() => expect(markerRun.sessions.markerSuggestionCounts.malformed).toBe(1))
+    expect((await markerRun.sessions.snapshot(created.id)).session.suggestion).toBeNull()
+    expect(markerRun.diagLogs.join('\n')).not.toContain(secretSuggestion)
+
+    await markerRun.file.flush()
+    const savedMarker = (await markerRun.file.load()).sessions.find((s) => s.id === created.id)
+    expect(savedMarker?.suggestRoute).toBe('marker')
+
+    // Changing KETTU_CODEX_SUGGEST=fork and toggling promptSuggestions off before resume still keeps
+    // marker developerInstructions stable (no cache bust) while suppressing suggestion delivery.
+    process.env.KETTU_CODEX_SUGGEST = 'fork'
+    markerRun.hostSettings.promptSuggestions = false
+    await (
+      markerRun.sessions as unknown as {
+        closeAll(records: SessionRecord[], keep: boolean): Promise<void>
+      }
+    ).closeAll([savedMarker!], true)
+    markerRun.mcpCalls.length = 0
+    await markerRun.sessions.queue(created.id, [{ type: 'text', text: 'Resume turn' }])
+    await vi.waitFor(() => expect(markerRun.mcpCalls.length).toBeGreaterThanOrEqual(1))
+    expect(markerRun.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'marker', plan: true })
+    expect(markerRun.sampleCalls).toHaveLength(0)
+
+    // 2. When Kettu MCP is off for Codex, standalone suggestMarkerPrompt is passed directly.
+    delete process.env.KETTU_CODEX_SUGGEST
+    const noMcpRun = codexHarness({
+      kettuMcp: false,
+      promptResults: [{ markerSuggestion: { text: 'Run tests', status: 'hit' } }],
+    })
+    await noMcpRun.sessions.load()
+    const noMcpSession = await noMcpRun.sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'No MCP turn' }],
+    })
+    await vi.waitFor(async () =>
+      expect((await noMcpRun.sessions.snapshot(noMcpSession.id)).session.suggestion).toBe(
+        'Run tests',
+      ),
+    )
+    expect(noMcpRun.newSessionOptions[0]?.suggestMarkerPrompt).toContain(
+      '<!--kettu-next: MESSAGE-->',
+    )
+
+    // 3. KETTU_CODEX_SUGGEST=fork pins 'fork', omits marker prompt, and falls back to sampleNextMessage.
+    process.env.KETTU_CODEX_SUGGEST = 'fork'
+    const forkRun = codexHarness()
+    await forkRun.sessions.load()
+    const forkSession = await forkRun.sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Use fork fallback' }],
+    })
+    await vi.waitFor(async () =>
+      expect((await forkRun.sessions.snapshot(forkSession.id)).session.suggestion).toBe(
+        'Sample fallback suggestion',
+      ),
+    )
+    expect(forkRun.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'none', plan: true })
+    expect(forkRun.sampleCalls).toEqual([{ sessionId: 'codex-thr-1', expectedTurnId: 'turn-1' }])
+    await forkRun.file.flush()
+    expect(
+      (await forkRun.file.load()).sessions.find((s) => s.id === forkSession.id)?.suggestRoute,
+    ).toBe('fork')
+
+    // 4. KETTU_CODEX_SUGGEST=off pins 'off' and disables suggestions completely.
+    process.env.KETTU_CODEX_SUGGEST = 'off'
+    const offRun = codexHarness({
+      promptResults: [{ markerSuggestion: { text: 'Ignored when off', status: 'hit' } }],
+    })
+    await offRun.sessions.load()
+    const offSession = await offRun.sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'No suggestions' }],
+    })
+    await vi.waitFor(() => expect(offRun.promptCount()).toBe(1))
+    await vi.waitFor(async () =>
+      expect((await offRun.sessions.snapshot(offSession.id)).session.status).toBe('ready'),
+    )
+    expect(offRun.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'none', plan: true })
+    expect((await offRun.sessions.snapshot(offSession.id)).session.suggestion).toBeNull()
+    expect(offRun.sampleCalls).toHaveLength(0)
+    await offRun.file.flush()
+    expect(
+      (await offRun.file.load()).sessions.find((s) => s.id === offSession.id)?.suggestRoute,
+    ).toBe('off')
+
+    // 5. Codex collaboration plan mode suppresses marker suggestions and metrics.
+    delete process.env.KETTU_CODEX_SUGGEST
+    const planRun = codexHarness({
+      collaborationMode: 'plan',
+      promptResults: [{ markerSuggestion: { text: 'Ignored in plan mode', status: 'hit' } }],
+    })
+    await planRun.sessions.load()
+    const planSession = await planRun.sessions.create({
+      agentId: 'codex',
+      projectPath: repo,
+      prompt: [{ type: 'text', text: 'Draft implementation plan' }],
+    })
+    await vi.waitFor(() => expect(planRun.promptCount()).toBe(1))
+    await vi.waitFor(async () =>
+      expect((await planRun.sessions.snapshot(planSession.id)).session.status).toBe('ready'),
+    )
+    expect((await planRun.sessions.snapshot(planSession.id)).session.suggestion).toBeNull()
+    expect(planRun.sessions.markerSuggestionCounts).toEqual({ hit: 0, miss: 0, malformed: 0 })
+
+    // 6. Legacy Codex session without suggestRoute keeps 'fork' on resume (no cache bust) and
+    //    upgrades to 'marker' when renewed with a fresh thread; persisted stray markers are stripped.
+    let shouldFailResume = false
+    const legacyHead = { agentId: 'codex' as const, acpSessionId: 'codex-legacy-1' }
+    const legacyPage = {
+      head: legacyHead,
+      session: EMPTY_SESSION,
+      entries: [
+        {
+          kind: 'user' as const,
+          id: 'e:1',
+          content: [{ type: 'text' as const, text: 'Earlier turn' }],
+          at: 1,
+        },
+        {
+          kind: 'agent' as const,
+          id: 'e:2',
+          markdown: 'Stored Codex reply.\n<!--kettu-next: Stray stored marker-->',
+          attachments: [],
+          streaming: false,
+        },
+      ],
+      from: 0,
+      older: null,
+      plan: null,
+    }
+    const legacyThreads = {
+      page: async () => legacyPage,
+      tail: async () => legacyPage,
+      entry: async () => ({ head: legacyHead, entry: legacyPage.entries[1]! }),
+      load: async () => ({
+        head: legacyHead,
+        session: EMPTY_SESSION,
+        entries: legacyPage.entries.map((entry, pos) => ({ pos, entry })),
+        setAside: [],
+      }),
+      write: async () => {},
+      flush: async () => {},
+      close: async () => {},
+    }
+    const legacyRun = codexHarness({
+      failResume: () => shouldFailResume,
+      threads: legacyThreads,
+      preSeed: [
+        {
+          id: 'legacy-codex',
+          agentId: 'codex',
+          acpSessionId: 'codex-legacy-1',
+          projectPath: repo,
+          title: 'Legacy Codex',
+          createdAt: 1,
+          updatedAt: 1,
+          lastViewedAt: null,
+          parentId: null,
+          origin: 'user',
+          description: null,
+          branch: null,
+        },
+      ],
+    })
+    await legacyRun.preSeed()
+    await legacyRun.sessions.load()
+
+    const initialSnap = await legacyRun.sessions.snapshot('legacy-codex')
+    expect(initialSnap.entries[1]).toMatchObject({
+      kind: 'agent',
+      markdown: 'Stored Codex reply.',
+    })
+
+    await legacyRun.sessions.prompt('legacy-codex', [{ type: 'text', text: 'Resume legacy' }])
+    await vi.waitFor(() => expect(legacyRun.sampleCalls).toHaveLength(1))
+    expect(legacyRun.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'none', plan: true })
+
+    await legacyRun.sessions.flush()
+    legacyRun.sessions.shutdown()
+    shouldFailResume = true
+    const renewedRun = codexHarness({
+      failResume: () => shouldFailResume,
+      threads: legacyThreads,
+      promptResults: [{ markerSuggestion: { text: 'Run checks', status: 'hit' } }],
+    })
+    await renewedRun.sessions.load()
+    await renewedRun.sessions.prompt('legacy-codex', [{ type: 'text', text: 'Renew legacy' }])
+    await vi.waitFor(async () =>
+      expect((await renewedRun.sessions.snapshot('legacy-codex')).session.suggestion).toBe(
+        'Run checks',
+      ),
+    )
+    expect(renewedRun.mcpCalls).toContainEqual({ kind: 'servers', suggests: 'marker', plan: true })
+    await renewedRun.file.flush()
+    expect(
+      (await renewedRun.file.load()).sessions.find((s) => s.id === 'legacy-codex')?.suggestRoute,
+    ).toBe('marker')
   })
 
   it('records Pi fork suggestion token usage and logs content-free cache/timing diagnostics (#5296)', async () => {
@@ -30238,6 +30853,15 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
       'claude-code': 'ready',
     }
     const disabledAgents = new Set<AgentId>()
+    const officialDisabledAgents = new Set<AgentId>()
+    const signInStates: Record<string, AgentStatus['signIn']> = {
+      antigravity: 'signed-in',
+      'antigravity~2': 'signed-in',
+      'antigravity~3': 'signed-in',
+      'claude-code': 'signed-in',
+    }
+    const credentialExpiredAgents = new Set<AgentId>()
+    const authRequiredCalls: { agentId: AgentId; credentialExpired?: boolean }[] = []
     let registeredAgents: AgentId[] = ['antigravity', 'antigravity~2']
 
     let msgSeq = 0
@@ -30373,8 +30997,10 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
       registered: true,
       hidden: false,
       disabled: disabledAgents.has(agentId),
+      ...(officialDisabledAgents.has(agentId) ? { officialDisabled: true } : {}),
       state: agentStates[agentId] ?? 'ready',
-      signIn: 'signed-in' as const,
+      signIn: signInStates[agentId] ?? 'signed-in',
+      ...(credentialExpiredAgents.has(agentId) ? { credentialExpired: true } : {}),
       capabilities,
       account: { kind: 'account' as const, label: agentNames[agentId] ?? agentId },
       limits: agentLimits[agentId] ?? [],
@@ -30391,7 +31017,11 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
     }
 
     const makeManager = (
-      opts: { continueAfterLimit?: boolean; autoSwitchAccountOnLimit?: boolean } = {},
+      opts: {
+        continueAfterLimit?: boolean
+        autoSwitchAccountOnLimit?: boolean
+        concurrencyRetryBackoffMs?: number
+      } = {},
     ) => {
       syncOptionsStore()
       return manager(
@@ -30400,6 +31030,9 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
           now: () => clock,
           threads,
           options: optionsStore,
+          ...(opts.concurrencyRetryBackoffMs !== undefined
+            ? { timings: { concurrencyRetryBackoffMs: opts.concurrencyRetryBackoffMs } }
+            : {}),
           settings: {
             continueAfterLimit: opts.continueAfterLimit ?? true,
             autoSwitchAccountOnLimit: opts.autoSwitchAccountOnLimit ?? false,
@@ -30414,7 +31047,18 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
             status: statusOf,
             statuses: () => registeredAgents.map((id) => statusOf(id)),
             runtime: (id: AgentId) => getRuntime(id),
-            ensureReady: async (id: AgentId) => getRuntime(id),
+            ensureReady: async (id: AgentId) => {
+              if (disabledAgents.has(id)) throw new HostError('agent_unavailable', `${id} disabled`)
+              return getRuntime(id)
+            },
+            authRequired: (id: AgentId, details?: { credentialExpired?: boolean }) => {
+              signInStates[id] = 'required'
+              if (details?.credentialExpired) credentialExpiredAgents.add(id)
+              authRequiredCalls.push({
+                agentId: id,
+                ...(details?.credentialExpired ? { credentialExpired: true } : {}),
+              })
+            },
             refreshLimits: async (id: AgentId) => {
               refreshLimitCalls.push(id)
             },
@@ -30434,10 +31078,14 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
       promptCalls,
       setConfigCalls,
       refreshLimitCalls,
+      authRequiredCalls,
       agentLimits,
       agentOptionsMap,
       agentStates,
       disabledAgents,
+      officialDisabledAgents,
+      signInStates,
+      credentialExpiredAgents,
       setRegisteredAgents: (next: AgentId[]) => {
         registeredAgents = next
       },
@@ -30643,16 +31291,6 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
 
     // 2) 开启开关：同 Harness + 同模型就绪备用号自动接力，并写入 info 透明提示与 takeover 分隔线。
     const hOn = createMultiAccountHarness(now)
-    hOn.agentLimits.antigravity = [
-      {
-        window: 'five_hour',
-        label: '5-hour',
-        usedPercent: 100,
-        resetsAt,
-        state: 'reached',
-        observedAt: now,
-      },
-    ]
     hOn.agentLimits['antigravity~2'] = [
       {
         window: 'five_hour',
@@ -30664,7 +31302,19 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
       },
     ]
     hOn.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
-      if (agentId === 'antigravity') throw new AgentRequestError('agent_error', LIMIT_ERR)
+      if (agentId === 'antigravity') {
+        hOn.agentLimits.antigravity = [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 100,
+            resetsAt,
+            state: 'reached',
+            observedAt: now,
+          },
+        ]
+        throw new AgentRequestError('agent_error', LIMIT_ERR)
+      }
       hOn.emitReply(target, 'Relayed ok!')
       return { stopReason: 'end_turn', tokens: null }
     })
@@ -30751,18 +31401,19 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
 
     // 场景 B：A 撞限额切到 B 后，B 同样撞限额（且 A 缓存看似恢复），绝不反向回切 A 造成死循环。
     const hLoop = createMultiAccountHarness(now)
-    hLoop.agentLimits.antigravity = [
-      {
-        window: 'five_hour',
-        label: '5-hour',
-        usedPercent: 100,
-        resetsAt,
-        state: 'reached',
-        observedAt: now,
-      },
-    ]
     hLoop.setPromptHandler(async (agentId) => {
-      if (agentId === 'antigravity~2') {
+      if (agentId === 'antigravity') {
+        hLoop.agentLimits.antigravity = [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 100,
+            resetsAt,
+            state: 'reached',
+            observedAt: now,
+          },
+        ]
+      } else if (agentId === 'antigravity~2') {
         // 即使把 A 的限额读数人为清成 ok，也必须被防循环链拦截不再切回 A。
         hLoop.agentLimits.antigravity = [
           {
@@ -31011,6 +31662,716 @@ describe('sessions.retry switchAgent & auto-switch backup account on plan limit 
       expect(enrichMgr.sessions.summary(created.id).lastTurn?.continuesAt).toBe(realReset)
     } finally {
       enrichMgr.sessions.shutdown()
+    }
+  })
+
+  it('pre-send auto-switches before executing when the current account is known exhausted, disabled, or credential-revoked (#7359)', async () => {
+    const repo = path.join(dir, 'repo-pre-send-auto-switch')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+
+    // Case 1: Known exhausted active limit window before sending on both create() and follow-up queue().
+    const hExhausted = createMultiAccountHarness(now)
+    hExhausted.agentLimits.antigravity = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: now,
+      },
+    ]
+    hExhausted.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 12,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    const { sessions: exhaustedSessions } = hExhausted.makeManager({
+      autoSwitchAccountOnLimit: true,
+    })
+    try {
+      await exhaustedSessions.load()
+      const created = await exhaustedSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Pre-send create on exhausted account' }],
+      })
+      await vi.waitFor(() => {
+        expect(exhaustedSessions.summary(created.id).agentId).toBe('antigravity~2')
+        expect(exhaustedSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      // Never sends a wasted prompt to exhausted antigravity.
+      expect(hExhausted.promptCalls.map((c) => c.agentId)).toEqual(['antigravity~2'])
+      const createSnap = await exhaustedSessions.open(created.id)
+      const createInfo = createSnap.entries.filter(
+        (e) => e.kind === 'notice' && e.severity === 'info',
+      )
+      expect(createInfo).toHaveLength(1)
+      expect(createInfo[0]!.kind === 'notice' && createInfo[0]!.description).toContain(
+        'Antigravity',
+      )
+      expect(createInfo[0]!.kind === 'notice' && createInfo[0]!.description).toContain(
+        'Antigravity 2nd',
+      )
+
+      // Now antigravity~2 becomes exhausted while antigravity recovers -> follow-up queue() switches back pre-send.
+      hExhausted.agentLimits.antigravity = [
+        {
+          window: 'five_hour',
+          label: '5-hour',
+          usedPercent: 5,
+          resetsAt,
+          state: 'ok',
+          observedAt: now,
+        },
+      ]
+      hExhausted.agentLimits['antigravity~2'] = [
+        {
+          window: 'five_hour',
+          label: '5-hour',
+          usedPercent: 100,
+          resetsAt,
+          state: 'reached',
+          observedAt: now,
+        },
+      ]
+      await exhaustedSessions.queue(created.id, [
+        { type: 'text', text: 'Follow-up after account 2 exhausted' },
+      ])
+      await vi.waitFor(() => {
+        expect(exhaustedSessions.summary(created.id).agentId).toBe('antigravity')
+        expect(exhaustedSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      expect(hExhausted.promptCalls.map((c) => c.agentId)).toEqual(['antigravity~2', 'antigravity'])
+      const followSnap = await exhaustedSessions.open(created.id)
+      expect(
+        followSnap.entries.some((e) => e.kind === 'takeover' && e.agentId === 'antigravity'),
+      ).toBe(true)
+    } finally {
+      exhaustedSessions.shutdown()
+    }
+
+    // Case 2: Disabled account switches pre-send on create() and follow-up prompt()/queue(); fails when off or no backup.
+    const hDisabled = createMultiAccountHarness(now)
+    hDisabled.setRegisteredAgents(['antigravity', 'antigravity~2', 'antigravity~3'])
+    hDisabled.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 10,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hDisabled.agentLimits['antigravity~3'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 20,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hDisabled.disabledAgents.add('antigravity')
+    const { sessions: disabledSessions } = hDisabled.makeManager({
+      autoSwitchAccountOnLimit: true,
+    })
+    try {
+      await disabledSessions.load()
+      const created = await disabledSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Create on disabled account' }],
+      })
+      await vi.waitFor(() => {
+        expect(disabledSessions.summary(created.id).agentId).toBe('antigravity~2')
+        expect(disabledSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      expect(hDisabled.promptCalls.map((c) => c.agentId)).toEqual(['antigravity~2'])
+
+      // Disable antigravity~2 before follow-up queue() -> switches to antigravity~3 cleanly.
+      hDisabled.disabledAgents.add('antigravity~2')
+      await disabledSessions.queue(created.id, [
+        { type: 'text', text: 'Follow-up after account 2 disabled' },
+      ])
+      await vi.waitFor(() => {
+        expect(disabledSessions.summary(created.id).agentId).toBe('antigravity~3')
+        expect(disabledSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      expect(hDisabled.promptCalls.map((c) => c.agentId)).toEqual([
+        'antigravity~2',
+        'antigravity~3',
+      ])
+
+      // Disable all remaining accounts -> rejects with agent_unavailable (no silent bypass).
+      hDisabled.disabledAgents.add('antigravity~3')
+      await expect(
+        disabledSessions.queue(created.id, [{ type: 'text', text: 'All disabled' }]),
+      ).rejects.toMatchObject({ code: 'agent_unavailable' })
+    } finally {
+      disabledSessions.shutdown()
+    }
+
+    // Case 3: Revoked / expired credentials (credentialExpired + auth_required session) switch pre-send on queue() and retry().
+    const hRevoked = createMultiAccountHarness(now)
+    hRevoked.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 15,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    const { sessions: revokedSessions } = hRevoked.makeManager({
+      autoSwitchAccountOnLimit: true,
+    })
+    try {
+      await revokedSessions.load()
+      const created = await revokedSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Healthy first turn' }],
+      })
+      await vi.waitFor(() => {
+        expect(revokedSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+
+      // Mark antigravity credentials revoked/expired before sending next prompt.
+      hRevoked.signInStates.antigravity = 'required'
+      hRevoked.credentialExpiredAgents.add('antigravity')
+      await revokedSessions.prompt(created.id, [
+        { type: 'text', text: 'Prompt after credentials revoked' },
+      ])
+      await vi.waitFor(() => {
+        expect(revokedSessions.summary(created.id).agentId).toBe('antigravity~2')
+        expect(revokedSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      expect(hRevoked.promptCalls.map((c) => c.agentId)).toEqual(['antigravity', 'antigravity~2'])
+      const snap = await revokedSessions.open(created.id)
+      const infoNotices = snap.entries.filter((e) => e.kind === 'notice' && e.severity === 'info')
+      expect(infoNotices).toHaveLength(1)
+      expect(infoNotices[0]!.kind === 'notice' && infoNotices[0]!.description).toContain(
+        'Antigravity 2nd',
+      )
+    } finally {
+      revokedSessions.shutdown()
+    }
+  })
+
+  it('guards against A -> B -> A loops across pre-send and post-turn failures and handles multi-hop revoked fallback (#7359)', async () => {
+    const repo = path.join(dir, 'repo-pre-send-anti-loop')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+
+    // Case 1: Pre-send switches exhausted A -> B, then B hits limit while A flips back to ok -> must NOT bounce back to A.
+    const hLoop = createMultiAccountHarness(now)
+    hLoop.agentLimits.antigravity = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: now,
+      },
+    ]
+    hLoop.setPromptHandler(async (agentId) => {
+      if (agentId === 'antigravity~2') {
+        hLoop.agentLimits.antigravity = [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 5,
+            resetsAt,
+            state: 'ok',
+            observedAt: now,
+          },
+        ]
+        hLoop.agentLimits['antigravity~2'] = [
+          {
+            window: 'five_hour',
+            label: '5-hour',
+            usedPercent: 100,
+            resetsAt,
+            state: 'reached',
+            observedAt: now,
+          },
+        ]
+      }
+      throw new AgentRequestError('agent_error', LIMIT_ERR)
+    })
+    const { sessions: loopSessions } = hLoop.makeManager({ autoSwitchAccountOnLimit: true })
+    try {
+      await loopSessions.load()
+      const created = await loopSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Pre-send anti-loop test' }],
+      })
+      await vi.waitFor(() => {
+        expect(loopSessions.summary(created.id).agentId).toBe('antigravity~2')
+        expect(loopSessions.summary(created.id).lastTurn?.reason).toBe('limit')
+      })
+      // A was skipped pre-send; B failed and did NOT bounce back to A despite A reading ok.
+      expect(hLoop.promptCalls.map((c) => c.agentId)).toEqual(['antigravity~2'])
+    } finally {
+      loopSessions.shutdown()
+    }
+
+    // Case 2: A (disabled) pre-send -> B (invalid_grant during turn) -> C (healthy), marking B authRequired.
+    const hChain = createMultiAccountHarness(now)
+    hChain.setRegisteredAgents(['antigravity', 'antigravity~2', 'antigravity~3'])
+    hChain.disabledAgents.add('antigravity')
+    hChain.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 5,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hChain.agentLimits['antigravity~3'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 30,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hChain.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
+      if (agentId === 'antigravity~2') {
+        throw new AgentRequestError(
+          'auth_required',
+          'oauth2: "invalid_grant" Token has been expired or revoked',
+        )
+      }
+      hChain.emitReply(target, `Completed on ${agentId}`)
+      return { stopReason: 'end_turn', tokens: null }
+    })
+    const { sessions: chainSessions } = hChain.makeManager({ autoSwitchAccountOnLimit: true })
+    try {
+      await chainSessions.load()
+      const created = await chainSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Multi-hop disabled -> revoked -> healthy' }],
+      })
+      await vi.waitFor(() => {
+        expect(chainSessions.summary(created.id).agentId).toBe('antigravity~3')
+        expect(chainSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      expect(hChain.promptCalls.map((c) => c.agentId)).toEqual(['antigravity~2', 'antigravity~3'])
+      expect(hChain.authRequiredCalls).toContainEqual({
+        agentId: 'antigravity~2',
+        credentialExpired: true,
+      })
+    } finally {
+      chainSessions.shutdown()
+    }
+  })
+
+  it('never switches accounts on content restrictions or concurrency/transient rate limits, and handles concurrency with a single cancellable retry on the original account (#7359)', async () => {
+    const repo = path.join(dir, 'repo-strict-no-switch')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+
+    // Case 1: Content restriction wrapped in HTTP 429 + RESOURCE_EXHAUSTED never switches accounts,
+    // emits clear content-restriction messaging with redacted secrets, and blocks delayed turnLimited.
+    const hContent = createMultiAccountHarness(now)
+    hContent.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 10,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hContent.setPromptHandler(async () => {
+      throw new AgentRequestError(
+        'agent_error',
+        'Error 429, Message: 请求内容命中上游限制规则，请调整后重试 (Bearer sk-secret-token-1234567890), Status: RESOURCE_EXHAUSTED, Details: []',
+      )
+    })
+    const { sessions: contentSessions } = hContent.makeManager({
+      autoSwitchAccountOnLimit: true,
+      concurrencyRetryBackoffMs: 10,
+    })
+    try {
+      await contentSessions.load()
+      const created = await contentSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Content restricted prompt' }],
+      })
+      await vi.waitFor(() => {
+        expect(contentSessions.summary(created.id).lastTurn?.reason).toBe('failed')
+      })
+      expect(contentSessions.summary(created.id).agentId).toBe('antigravity')
+      expect(hContent.promptCalls.map((c) => c.agentId)).toEqual(['antigravity'])
+
+      // Even if a delayed turnLimited arrives immediately after, it must NOT upgrade or switch.
+      const reached5h: PlanLimit = {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 100,
+        resetsAt,
+        state: 'reached',
+        observedAt: now,
+      }
+      contentSessions.turnLimited(created.id, hContent.statusOf('antigravity') as never, reached5h)
+      expect(contentSessions.summary(created.id).agentId).toBe('antigravity')
+      expect(contentSessions.summary(created.id).lastTurn?.reason).toBe('failed')
+
+      const snap = await contentSessions.open(created.id)
+      const errNotice = snap.entries.find((e) => e.kind === 'notice' && e.severity === 'error')
+      expect(errNotice?.kind).toBe('notice')
+      if (errNotice?.kind === 'notice') {
+        expect(errNotice.title).toMatch(/content restriction|内容限制/i)
+        expect(errNotice.description).toContain('Antigravity')
+        expect(errNotice.description).not.toContain('sk-secret-token-1234567890')
+      }
+    } finally {
+      contentSessions.shutdown()
+    }
+
+    // Case 2a: Concurrency 429 retries ONCE on the original account after backoff and succeeds without switching.
+    const hConcRecover = createMultiAccountHarness(now)
+    hConcRecover.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 10,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    let concAttempts = 0
+    hConcRecover.setPromptHandler(async (_agentId, _acpId, _blocks, target) => {
+      concAttempts += 1
+      if (concAttempts === 1) {
+        throw new AgentRequestError(
+          'agent_error',
+          'Error 429, Message: Too many concurrent requests from your IP (IP redacted) for this API key (limit: 2). Please retry later.',
+        )
+      }
+      hConcRecover.emitReply(target, 'Recovered on original account')
+      return { stopReason: 'end_turn', tokens: null }
+    })
+    const { sessions: concRecoverSessions } = hConcRecover.makeManager({
+      autoSwitchAccountOnLimit: true,
+      concurrencyRetryBackoffMs: 10,
+    })
+    try {
+      await concRecoverSessions.load()
+      const created = await concRecoverSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Concurrency transient retry test' }],
+      })
+      await vi.waitFor(() => {
+        expect(concRecoverSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      expect(concRecoverSessions.summary(created.id).agentId).toBe('antigravity')
+      expect(hConcRecover.promptCalls.map((c) => c.agentId)).toEqual(['antigravity', 'antigravity'])
+    } finally {
+      concRecoverSessions.shutdown()
+    }
+
+    // Case 2b: Persistent concurrency 429 fails cleanly on the original account after 1 retry, NEVER switches.
+    const hConcFail = createMultiAccountHarness(now)
+    hConcFail.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 10,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hConcFail.setPromptHandler(async () => {
+      throw new AgentRequestError(
+        'agent_error',
+        'Error 429, Message: Too many concurrent requests from your IP (IP redacted) for this API key (limit: 2). Please retry later.',
+      )
+    })
+    const { sessions: concFailSessions } = hConcFail.makeManager({
+      autoSwitchAccountOnLimit: true,
+      concurrencyRetryBackoffMs: 10,
+    })
+    try {
+      await concFailSessions.load()
+      const created = await concFailSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Concurrency persistent failure test' }],
+      })
+      await vi.waitFor(() => {
+        expect(concFailSessions.summary(created.id).lastTurn?.reason).toBe('failed')
+      })
+      expect(concFailSessions.summary(created.id).agentId).toBe('antigravity')
+      expect(hConcFail.promptCalls.map((c) => c.agentId)).toEqual(['antigravity', 'antigravity'])
+      const snap = await concFailSessions.open(created.id)
+      const errNotice = snap.entries.find((e) => e.kind === 'notice' && e.severity === 'error')
+      expect(errNotice?.kind).toBe('notice')
+      if (errNotice?.kind === 'notice') {
+        expect(errNotice.title).toMatch(/concurrent|并发/i)
+      }
+    } finally {
+      concFailSessions.shutdown()
+    }
+
+    // Case 2c: User cancels during concurrency backoff wait -> immediately cancels with no retry and no switch.
+    const hConcCancel = createMultiAccountHarness(now)
+    hConcCancel.setPromptHandler(async () => {
+      throw new AgentRequestError(
+        'agent_error',
+        'Error 429, Message: Too many concurrent requests for this API key (limit: 2). Please retry later.',
+      )
+    })
+    const { sessions: concCancelSessions } = hConcCancel.makeManager({
+      autoSwitchAccountOnLimit: true,
+      concurrencyRetryBackoffMs: 5_000,
+    })
+    try {
+      await concCancelSessions.load()
+      const created = await concCancelSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Cancel during concurrency backoff' }],
+      })
+      await vi.waitFor(() => {
+        expect(hConcCancel.promptCalls).toHaveLength(1)
+      })
+      await vi.waitFor(async () => {
+        const snap = await concCancelSessions.open(created.id)
+        expect(snap.session.modelWait?.attempt).toBe(1)
+      })
+      await concCancelSessions.cancel(created.id)
+      await vi.waitFor(() => {
+        expect(concCancelSessions.summary(created.id).lastTurn?.reason).toBe('cancelled')
+      })
+      expect(concCancelSessions.summary(created.id).agentId).toBe('antigravity')
+      expect(hConcCancel.promptCalls.map((c) => c.agentId)).toEqual(['antigravity'])
+    } finally {
+      concCancelSessions.shutdown()
+    }
+
+    // Case 3: Bare 429 + RESOURCE_EXHAUSTED without quota cue never switches accounts.
+    const hBare = createMultiAccountHarness(now)
+    hBare.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 10,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hBare.setPromptHandler(async () => {
+      throw new AgentRequestError(
+        'agent_error',
+        'Error 429, Status: RESOURCE_EXHAUSTED, Details: []',
+      )
+    })
+    const { sessions: bareSessions } = hBare.makeManager({
+      autoSwitchAccountOnLimit: true,
+      concurrencyRetryBackoffMs: 10,
+    })
+    try {
+      await bareSessions.load()
+      const created = await bareSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Bare 429 test' }],
+      })
+      await vi.waitFor(() => {
+        expect(bareSessions.summary(created.id).lastTurn?.reason).toBe('failed')
+      })
+      expect(bareSessions.summary(created.id).agentId).toBe('antigravity')
+      expect(hBare.promptCalls.map((c) => c.agentId)).toEqual(['antigravity'])
+    } finally {
+      bareSessions.shutdown()
+    }
+  })
+
+  it('handles pre-send switch on sessions.retry from auth_required, officialDisabled accounts, and queued prompts via drainQueue without mid-turn switching (#7359)', async () => {
+    const repo = path.join(dir, 'repo-pre-send-retry-queue')
+    await mkdir(repo, { recursive: true })
+    const now = 1_800_000_000_000
+    const resetsAt = now + 2 * 3_600_000
+
+    // Case 1: officialDisabled on current account triggers pre-send switch and excludes officialDisabled backups.
+    const hOfficial = createMultiAccountHarness(now)
+    hOfficial.setRegisteredAgents(['antigravity', 'antigravity~2', 'antigravity~3'])
+    hOfficial.officialDisabledAgents.add('antigravity')
+    hOfficial.officialDisabledAgents.add('antigravity~2')
+    hOfficial.agentLimits['antigravity~3'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 25,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    const { sessions: officialSessions } = hOfficial.makeManager({
+      autoSwitchAccountOnLimit: true,
+    })
+    try {
+      await officialSessions.load()
+      const created = await officialSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Skip officialDisabled accounts' }],
+      })
+      await vi.waitFor(() => {
+        expect(officialSessions.summary(created.id).agentId).toBe('antigravity~3')
+        expect(officialSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      expect(hOfficial.promptCalls.map((c) => c.agentId)).toEqual(['antigravity~3'])
+    } finally {
+      officialSessions.shutdown()
+    }
+
+    // Case 2: Queued prompt during a running turn NEVER switches mid-turn; once the running turn
+    // ends and the current account is exhausted, drainQueue pre-send switches before sending queued item.
+    const hQueue = createMultiAccountHarness(now)
+    hQueue.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 10,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    let finishTurn1: (() => void) | null = null
+    let turn1Started = false
+    hQueue.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
+      if (agentId === 'antigravity') {
+        turn1Started = true
+        await new Promise<void>((resolve) => {
+          finishTurn1 = resolve
+        })
+        hQueue.emitReply(target, 'Turn 1 finished on antigravity')
+        return { stopReason: 'end_turn', tokens: null }
+      }
+      hQueue.emitReply(target, 'Queued turn 2 ran on backup')
+      return { stopReason: 'end_turn', tokens: null }
+    })
+    const { sessions: queueSessions } = hQueue.makeManager({ autoSwitchAccountOnLimit: true })
+    try {
+      await queueSessions.load()
+      const created = await queueSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Turn 1 running' }],
+      })
+      await vi.waitFor(() => {
+        expect(turn1Started).toBe(true)
+      })
+      // Exhaust antigravity mid-turn and queue a follow-up: must NOT mid-turn switch!
+      hQueue.agentLimits.antigravity = [
+        {
+          window: 'five_hour',
+          label: '5-hour',
+          usedPercent: 100,
+          resetsAt,
+          state: 'reached',
+          observedAt: now,
+        },
+      ]
+      const queued = await queueSessions.queue(created.id, [
+        { type: 'text', text: 'Queued turn 2' },
+      ])
+      expect(queued.itemId).not.toBeNull()
+      expect(queueSessions.summary(created.id).agentId).toBe('antigravity')
+
+      // Finish turn 1 -> drainQueue detects antigravity is exhausted and pre-send switches to antigravity~2.
+      finishTurn1!()
+      await vi.waitFor(() => {
+        expect(queueSessions.summary(created.id).agentId).toBe('antigravity~2')
+        expect(queueSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+        expect(hQueue.promptCalls).toHaveLength(2)
+      })
+      expect(hQueue.promptCalls.map((c) => c.agentId)).toEqual(['antigravity', 'antigravity~2'])
+    } finally {
+      queueSessions.shutdown()
+    }
+
+    // Case 3: sessions.retry() on a session in auth_required switches pre-send to healthy backup and replays.
+    const hRetryReal = createMultiAccountHarness(now)
+    hRetryReal.agentLimits['antigravity~2'] = [
+      {
+        window: 'five_hour',
+        label: '5-hour',
+        usedPercent: 10,
+        resetsAt,
+        state: 'ok',
+        observedAt: now,
+      },
+    ]
+    hRetryReal.setPromptHandler(async (agentId, _acpId, _blocks, target) => {
+      if (agentId === 'antigravity') {
+        throw new AgentRequestError(
+          'auth_required',
+          'oauth2: "invalid_grant" Token has been expired or revoked',
+        )
+      }
+      hRetryReal.emitReply(target, 'Retried on backup account')
+      return { stopReason: 'end_turn', tokens: null }
+    })
+    // Disable antigravity~2 initially so turn 1 settles in auth_required on antigravity, then re-enable antigravity~2 before retry().
+    hRetryReal.disabledAgents.add('antigravity~2')
+    const { sessions: retryAuthSessions } = hRetryReal.makeManager({
+      autoSwitchAccountOnLimit: true,
+    })
+    try {
+      await retryAuthSessions.load()
+      const created = await retryAuthSessions.create({
+        agentId: 'antigravity',
+        projectPath: repo,
+        prompt: [{ type: 'text', text: 'Prompt that lands in auth_required' }],
+      })
+      await vi.waitFor(() => {
+        expect(retryAuthSessions.summary(created.id).status).toBe('auth_required')
+      })
+      expect(retryAuthSessions.summary(created.id).agentId).toBe('antigravity')
+
+      // Backup becomes available -> sessions.retry() pre-send switches from auth_required and replays.
+      hRetryReal.disabledAgents.delete('antigravity~2')
+      await retryAuthSessions.retry(created.id)
+      await vi.waitFor(() => {
+        expect(retryAuthSessions.summary(created.id).agentId).toBe('antigravity~2')
+        expect(retryAuthSessions.summary(created.id).lastTurn?.reason).toBe('end_turn')
+      })
+      expect(hRetryReal.promptCalls.map((c) => c.agentId)).toEqual(['antigravity', 'antigravity~2'])
+    } finally {
+      retryAuthSessions.shutdown()
     }
   })
 })

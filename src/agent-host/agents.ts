@@ -77,7 +77,7 @@ import {
   planName,
   pruneStaleCodexSpendLimits,
 } from './codex/account'
-import { limitsForModel } from '@shared/plan-limits'
+import { classifyTurnError, limitsForModel } from '@shared/plan-limits'
 import type { VendorUsage } from './vendor-usage/common'
 import type { ToolListing } from './tool-gateway'
 import {
@@ -418,7 +418,7 @@ import {
   planWindow,
 } from './session-updates'
 import { readSettings } from './settings-file'
-import { withHome, type EnvironmentService } from './shell-env'
+import { withHome, type EnvironmentService, type NodeProbe } from './shell-env'
 import type {
   AgentsFile,
   AgentUpdatesFile,
@@ -429,6 +429,10 @@ import type {
 import { readUvxVersion, uvxFetchArgs, writeUvxVersion } from './uvx-install'
 import { neutralCodexCwd } from './codex/neutral-cwd'
 import { compareVersions, normalizeVersion, versionAtLeast } from './versions'
+import {
+  resolveWindowsNvmProxyTarget,
+  type ResolveWindowsNvmProxyOptions,
+} from './windows-nvm-proxy'
 
 /** The process a process driver speaks over. */
 export interface LaunchedAgent extends AgentRun {
@@ -633,6 +637,8 @@ export interface AgentManagerDeps extends DriverOverrides {
   probeCli?: CliProbe
   /** Identifies desktop GUI app binaries without spawning them; defaults to static file checks. */
   isDesktopApp?(file: string): Promise<boolean>
+  /** Optional filesystem/registry overrides for Windows NVM 2.0 proxy resolution (used in tests). */
+  windowsNvmProxy?: Pick<ResolveWindowsNvmProxyOptions, 'fs' | 'readRegistry'>
   /** Where the versions of the user's CLIs are asked and kept; one of its own by default. */
   cliVersions?: CliVersions
   timings?: Partial<AgentTimings>
@@ -1810,7 +1816,7 @@ export class AgentManager {
               isExecutable,
             })
           : [],
-        this.cliMethod(h, detection, env),
+        this.cliMethod(h, detection, env, node),
       ])
       effective = detection
     }
@@ -1888,6 +1894,7 @@ export class AgentManager {
     h: Harness,
     detection: Detection,
     env: Env,
+    node: Pick<NodeProbe, 'nodePath' | 'nodeVersion'> | null = null,
   ): Promise<{
     method: ProgramMethod | null
     global: GlobalInstall | null
@@ -1929,9 +1936,27 @@ export class AgentManager {
       const fromShim = routeOf(target) ?? routeOf(await realpath(target).catch(() => target))
       if (fromShim) return fromShim
     }
-    const real = await realpath(found).catch(() => found)
+    const resolveReal =
+      platform === 'win32' && this.deps.windowsNvmProxy?.fs
+        ? this.deps.windowsNvmProxy.fs.realpath
+        : realpath
+    const real = await resolveReal(found).catch(() => found)
     const direct = routeOf(real)
     if (direct) return direct
+    if (platform === 'win32') {
+      const nvmProxyTarget = await resolveWindowsNvmProxyTarget(real, {
+        found,
+        env,
+        node: node ?? this.deps.env.nodeProbe(),
+        ...this.deps.windowsNvmProxy,
+      })
+      if (nvmProxyTarget) {
+        const fromNvmProxy =
+          routeOf(nvmProxyTarget) ??
+          routeOf(await resolveReal(nvmProxyTarget).catch(() => nvmProxyTarget))
+        if (fromNvmProxy) return fromNvmProxy
+      }
+    }
     const managedRoot =
       detection.state === 'available'
         ? detection.spec?.env?.CODEX_MANAGED_PACKAGE_ROOT?.trim() || null
@@ -6780,22 +6805,25 @@ export class AgentManager {
   /** Whether the agent tells its plan limits: from its connection, or from its report. */
   hasLimits(agentId: AgentId): boolean {
     const slot = this.slots.get(agentId)
+    if (!slot) return false
+    // Added Codebuddy Code agents sign in only with an API key (in-memory credentials) and never
+    // read the default CLI sign-in file.
+    if (slot.def.id === 'codebuddy' && signsInWithKeyOnly(slot.id)) return false
     return (
-      !!slot &&
-      (slot.def.id === 'opencode' ||
-        limitsReport(slot.def.id) !== null ||
-        [
-          'grok',
-          'mistral-vibe',
-          'copilot',
-          'qoder',
-          'qoder-cn',
-          'kilo',
-          'auggie',
-          'antigravity',
-        ].includes(slot.def.id) ||
-        storedSignInReader(slot.def.id) !== null ||
-        this.driver(slot).reads?.limits === true)
+      slot.def.id === 'opencode' ||
+      limitsReport(slot.def.id) !== null ||
+      [
+        'grok',
+        'mistral-vibe',
+        'copilot',
+        'qoder',
+        'qoder-cn',
+        'kilo',
+        'auggie',
+        'antigravity',
+      ].includes(slot.def.id) ||
+      storedSignInReader(slot.def.id) !== null ||
+      this.driver(slot).reads?.limits === true
     )
   }
 
@@ -6813,7 +6841,21 @@ export class AgentManager {
   /** The limits from the connection when it reads them, else from the agent's report. */
   private async readLimits(slot: Slot, force = false, probePlan = false): Promise<void> {
     const stored = storedSignInReader(slot.def.id)
-    if (stored) return this.readWithStoredSignIn(slot, stored)
+    if (stored) {
+      if (slot.def.id === 'codebuddy') {
+        if (slot.credentialExpired) return
+        if (signsInWithKeyOnly(slot.id) || slot.apiKey || throughGateway(slot)) {
+          const now = Date.now()
+          slot.limitsReadAt = now
+          this.clearLimitsError(slot)
+          slot.limits.clear()
+          slot.balances = []
+          this.emit(slot)
+          return
+        }
+      }
+      return this.readWithStoredSignIn(slot, stored)
+    }
     if (slot.def.id === 'antigravity') return this.readAntigravityLimits(slot, force, probePlan)
     if (slot.def.id === 'claude-code') {
       const configured = await this.syncClaudeConfiguredAccount(slot)
@@ -7294,7 +7336,7 @@ export class AgentManager {
     try {
       usage = await reader.read({
         env: this.deps.env.agentEnv(slot.id),
-        home: os.homedir(),
+        home: this.deps.homeDir ?? os.homedir(),
         platform: this.deps.platform,
         now,
         ...(slot.def.id === 'cursor'
@@ -11034,7 +11076,47 @@ export class AgentManager {
       if (!canStart) return
       if (afterSignIn || (wasRequired && slot.signIn === 'signed-in')) slot.limitsReadAt = 0
       const beforeLimitsReadAt = slot.limitsReadAt
-      if (this.hasLimits(agentId)) {
+      if (slot.def.id === 'codebuddy') {
+        const wasRunning = !!slot.runtime
+        const runtime = await this.ensureReady(agentId)
+        // A freshly started process already ran readCodebuddySignIn in startProcess; only re-read
+        // when reusing an existing process.
+        if (wasRunning && !signsInWithKeyOnly(agentId)) {
+          await this.readCodebuddySignIn(slot, runtime.connection).catch((error: unknown) => {
+            this.deps.diagnostics.log(
+              'warn',
+              `${slot.name}: its user info read failed: ${(error as Error).message}`,
+            )
+          })
+        }
+        if (slot.signIn === 'required' || slot.apiKey || throughGateway(slot)) {
+          if (slot.limits.size > 0 || slot.balances.length > 0 || slot.limitsError !== null) {
+            slot.limits.clear()
+            slot.balances = []
+            this.clearLimitsError(slot)
+            this.emit(slot)
+          }
+        } else if (!slot.credentialExpired && this.hasLimits(agentId)) {
+          await this.refreshLimits(agentId, { force: force || afterSignIn }).catch(
+            (error: unknown) => {
+              this.deps.diagnostics.log(
+                'warn',
+                `${slot.name}: the plan limits read failed: ${agentError(error).message}`,
+              )
+            },
+          )
+        }
+        if (
+          slot.signIn !== 'required' &&
+          !slot.optionsRun &&
+          runtime.connection.unpromptedSessions &&
+          (afterSignIn ||
+            !this.hooks.optionsKnown(agentId) ||
+            (await this.hasStaleConfigOptions(agentId)))
+        ) {
+          this.scheduleOptionsRefresh(slot)
+        }
+      } else if (this.hasLimits(agentId)) {
         const forceLimits = force || afterSignIn
         await this.refreshLimits(agentId, {
           force: forceLimits,
@@ -11051,28 +11133,7 @@ export class AgentManager {
           this.clearUnverifiableRequiredAfterSignIn(slot)
         }
       } else {
-        const wasRunning = !!slot.runtime
-        const runtime = await this.ensureReady(agentId)
-        // 新启动的进程在 startProcess 内已完成一次 readCodebuddySignIn，仅在复用已有进程时补读。
-        if (wasRunning && slot.def.id === 'codebuddy' && !signsInWithKeyOnly(agentId)) {
-          await this.readCodebuddySignIn(slot, runtime.connection).catch((error: unknown) => {
-            this.deps.diagnostics.log(
-              'warn',
-              `${slot.name}: its user info read failed: ${(error as Error).message}`,
-            )
-          })
-        }
-        if (
-          slot.def.id === 'codebuddy' &&
-          slot.signIn !== 'required' &&
-          !slot.optionsRun &&
-          runtime.connection.unpromptedSessions &&
-          (afterSignIn ||
-            !this.hooks.optionsKnown(agentId) ||
-            (await this.hasStaleConfigOptions(agentId)))
-        ) {
-          this.scheduleOptionsRefresh(slot)
-        }
+        await this.ensureReady(agentId)
       }
     } catch (error) {
       // Still signed out: the notice stays, and opening the page is not an error.
@@ -11771,6 +11832,8 @@ export class AgentManager {
     slot.account = null
     slot.grokIdentityCache = null
     slot.limits.clear()
+    slot.balances = []
+    this.clearLimitsError(slot)
     slot.limitsReadAt = 0
     this.clearAntigravityLimitsDeferred(slot)
     slot.answeredSignIn = null
@@ -11885,6 +11948,8 @@ export class AgentManager {
     slot.account = null
     slot.accountRefused = false
     slot.limits.clear()
+    slot.balances = []
+    this.clearLimitsError(slot)
     slot.limitsReadAt = 0
     this.clearAntigravityLimitsDeferred(slot)
     slot.answeredSignIn = null
@@ -13651,10 +13716,13 @@ export function agentError(error: unknown): HostError {
   if (error instanceof HostError) return error
   if (error instanceof AgentRequestError) {
     switch (error.kind) {
-      case 'auth_required':
+      case 'auth_required': {
+        const classified = classifyTurnError({ message: error.message, data: error.data })
         if (
           hasQuotaOrRateLimitJsonError(error.message) ||
-          matchesQuotaOrRateLimitErrorData(error.data)
+          matchesQuotaOrRateLimitErrorData(error.data) ||
+          classified.kind === 'content_restricted' ||
+          classified.kind === 'concurrency_limit'
         ) {
           return new HostError('agent_error', error.message, {
             code: error.code,
@@ -13662,6 +13730,7 @@ export function agentError(error: unknown): HostError {
           })
         }
         return new HostError('auth_required', error.message, { code: error.code })
+      }
       case 'closed':
         return new HostError('agent_unavailable', t('agent.stoppedBeforeAnswer'))
       default:

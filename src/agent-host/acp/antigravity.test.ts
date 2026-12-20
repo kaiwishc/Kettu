@@ -2890,6 +2890,126 @@ describe("agy's full access", () => {
     ]).toEqual(['claude', 'medium', FULL])
     connection.close()
   })
+
+  it('preserves fullAccess and app-data-dir routing on transient readHelp timeout and refreshes live via _kettu/router_capabilities (#7855)', async () => {
+    let clientCtx: AgentContext | null = null
+    const resumeMetas: Array<Record<string, unknown> | undefined> = []
+    const ignored: string[] = []
+
+    const makePendingAgy = (version: string) => {
+      const app = agent({ name: 'agy-pending' })
+        .onRequest(methods.agent.initialize, (ctx) => {
+          clientCtx = ctx.client
+          return {
+            protocolVersion: 1,
+            agentCapabilities: {
+              loadSession: true,
+              sessionCapabilities: { resume: {}, close: {}, fork: {} },
+            },
+            agentInfo: { name: 'Antigravity ACP Server', version },
+            authMethods: [],
+            _meta: {
+              'sh.kettu/session-flag-pending': '--dangerously-skip-permissions',
+              'sh.kettu/session-args-pending': ['--app-data-dir'],
+            },
+          }
+        })
+        .onRequest(methods.agent.session.new, () => ({
+          sessionId: 's-pending',
+          configOptions: [agyModes('default')],
+        }))
+        .onRequest(methods.agent.session.resume, (ctx) => {
+          resumeMetas.push(ctx.params._meta as Record<string, unknown> | undefined)
+          return { configOptions: [agyModes('default')] }
+        })
+      return AcpConnection.connect(inProcessTransport(app), {
+        traffic: () => {},
+        account: () => {},
+        ignored: (_sessionId, detail) => ignored.push(detail),
+        log: () => {},
+        agentId: 'antigravity',
+        name: 'Google Antigravity',
+        agyAppDataDir: async (id) => (id === 'ide-1' ? 'antigravity' : 'antigravity-cli'),
+      })
+    }
+
+    // Old agy (< 1.5.9) still never offers fullAccess even when the router probe is pending.
+    const oldConn = makePendingAgy('1.5.8')
+    await oldConn.initialize('1.0.0')
+    expect(oldConn.offersFullAccess?.()).toBe(false)
+    oldConn.close()
+
+    // agy >= 1.5.9 stays usable with Full access and --app-data-dir while help probe is pending.
+    resumeMetas.length = 0
+    const conn = makePendingAgy('1.6.1')
+    try {
+      await conn.initialize('1.0.0')
+      expect(conn.offersFullAccess?.()).toBe(true)
+
+      const resumed = await conn.resumeSession('ide-1', '/repo', { fullAccess: true })
+      expect(resumeMetas[0]).toEqual({
+        'sh.kettu/session-args': { '--app-data-dir': 'antigravity' },
+        'sh.kettu/session-flag': true,
+      })
+      expect(valueOf(resumed.config, 'mode')).toBe(FULL)
+      expect(resumed.config.find((o) => o.id === 'mode')?.choices?.map((c) => c.value)).toContain(
+        FULL,
+      )
+
+      // Open a non-full session and register a target to observe live mode menu refresh.
+      const opened = await conn.newSession('/repo')
+      const { target } = threadTarget()
+      target.apply({
+        patches: [{ op: 'session.update', changes: { config: opened.config } }],
+        effects: [],
+      })
+      conn.register(opened.sessionId, target)
+      expect(
+        target
+          .context()
+          .thread.session.config.find((o) => o.id === 'mode')
+          ?.choices?.map((c) => c.value),
+      ).toContain(FULL)
+
+      // When a deferred --help probe finishes cleanly without the flag, capabilities and menu update live.
+      await clientCtx!.notify('_kettu/router_capabilities', {
+        'sh.kettu/session-flag': null,
+        'sh.kettu/session-args': [],
+      })
+      await vi.waitFor(() => {
+        expect(conn.offersFullAccess?.()).toBe(false)
+        expect(
+          target
+            .context()
+            .thread.session.config.find((o) => o.id === 'mode')
+            ?.choices?.map((c) => c.value),
+        ).not.toContain(FULL)
+      })
+      expect(ignored).toEqual([])
+
+      // Subsequent IDE resume omits --app-data-dir and --dangerously-skip-permissions once cleared.
+      resumeMetas.length = 0
+      await conn.resumeSession('ide-1', '/repo', { fullAccess: true })
+      expect(resumeMetas[0]).toBeUndefined()
+
+      // Confirming capabilities later re-enables fullAccess and restores the Full access menu choice.
+      await clientCtx!.notify('_kettu/router_capabilities', {
+        'sh.kettu/session-flag': '--dangerously-skip-permissions',
+        'sh.kettu/session-args': ['--app-data-dir'],
+      })
+      await vi.waitFor(() => {
+        expect(conn.offersFullAccess?.()).toBe(true)
+        expect(
+          target
+            .context()
+            .thread.session.config.find((o) => o.id === 'mode')
+            ?.choices?.map((c) => c.value),
+        ).toContain(FULL)
+      })
+    } finally {
+      conn.close()
+    }
+  })
 })
 
 describe("agy's system prompt", () => {
@@ -4529,6 +4649,7 @@ describe('agy per-session app_data_dir routing', () => {
 describe('hidden reply-tail next-message marker stripping (#3185)', () => {
   function markerAgy(
     options: {
+      agentId?: AcpHooks['agentId']
       version?: string
       onLoad?: (
         sessionId: string,
@@ -4580,7 +4701,7 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
       account: () => {},
       ignored: () => {},
       log: () => {},
-      agentId: 'antigravity',
+      agentId: options.agentId ?? 'antigravity',
       name: 'Google Antigravity',
       agyTailReader: null,
       ...(options.agyStore ? { agyStore: options.agyStore } : {}),
@@ -4960,6 +5081,111 @@ describe('hidden reply-tail next-message marker stripping (#3185)', () => {
     agy.end()
     await turn
     agy.connection.close()
+  })
+
+  it('strips leaked Antigravity <SYSTEM_MESSAGE> blocks across streaming chunks, replay, and cancel while keeping fenced examples and suggestion markers (#7856)', async () => {
+    const leaked = [
+      'user',
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      '[Message] timestamp=2026-12-07T13:37:52Z sender=s-1/task-2627 priority=MESSAGE_PRIORITY_HIGH content=Task finished',
+      'Log: file:///tmp/.system_generated/tasks/task-2627.log',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n')
+
+    const agy = markerAgy({
+      agentId: 'antigravity~work',
+      onLoad: async (sessionId, client) => {
+        if (sessionId !== 's-replay-sys') return
+        await client.notify(methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `Replayed reply.\n${leaked}` },
+          },
+        })
+      },
+    })
+    await agy.connection.initialize('1.0.0')
+    const { sessionId } = await agy.connection.newSession('/repo')
+    const base = threadTarget()
+    agy.connection.register(sessionId, base.target)
+
+    // Turn 1: fenced literal example + real outside leak split across tiny chunks + trailing suggestion.
+    const fencedExample = ['```text', leaked, '```'].join('\n')
+    const fullTurn1 = `Summary:\n${fencedExample}\n${leaked}\n<!--kettu-next: Run tests-->`
+    const turn1 = agy.connection.prompt(sessionId, text('run checks'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(1))
+    for (let i = 0; i < fullTurn1.length; i += 7) {
+      await agy.notify({
+        sessionUpdate: 'agent_message_chunk',
+        messageId: 'm-sys-1',
+        content: { type: 'text', text: fullTurn1.slice(i, i + 7) },
+      })
+    }
+    agy.end()
+    const res1 = await turn1
+    expect(agentMarkdowns(base)).toEqual([`Summary:\n${fencedExample}`])
+    expect(res1.markerSuggestion).toEqual({ text: 'Run tests', status: 'hit' })
+
+    // Turn 2: cancelled mid-leak discards the confirmed preamble without leaking.
+    const turn2 = agy.connection.prompt(sessionId, text('cancel mid-leak'))
+    await vi.waitFor(() => expect(agy.prompts).toHaveLength(2))
+    await agy.notify({
+      sessionUpdate: 'agent_message_chunk',
+      messageId: 'm-sys-2',
+      content: {
+        type: 'text',
+        text:
+          'Halfway done.\nuser\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. ' +
+          'It is provided by the system',
+      },
+    })
+    await agy.connection.cancel(sessionId)
+    const res2 = await turn2
+    expect(res2.stopReason).toBe('cancelled')
+    expect(agentMarkdowns(base)).toEqual([`Summary:\n${fencedExample}`, 'Halfway done.'])
+
+    // History replay strips leaked blocks before persisting/emitting.
+    const replay = threadTarget()
+    const replayTarget: SessionTarget = {
+      ...replay.target,
+      context: () => ({ ...replay.target.context(), replaying: true }),
+    }
+    agy.connection.register('s-replay-sys', replayTarget)
+    await agy.connection.loadSession('s-replay-sys', '/repo')
+    expect(agentMarkdowns(replay)).toEqual(['Replayed reply.'])
+    agy.connection.close()
+  })
+
+  it('does not strip <SYSTEM_MESSAGE> templates for non-Antigravity ACP agents (#7856)', async () => {
+    const payload = [
+      'Normal output.',
+      'user',
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      '[Message] literal from another agent',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n')
+
+    const nonAgy = markerAgy({ agentId: 'gemini' })
+    await nonAgy.connection.initialize('1.0.0')
+    const { sessionId } = await nonAgy.connection.newSession('/repo')
+    const base = threadTarget()
+    nonAgy.connection.register(sessionId, base.target)
+
+    const turn = nonAgy.connection.prompt(sessionId, text('echo template'))
+    await vi.waitFor(() => expect(nonAgy.prompts).toHaveLength(1))
+    await nonAgy.notify({
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: payload },
+    })
+    nonAgy.end()
+    await turn
+    expect(agentMarkdowns(base)).toEqual([payload])
+    nonAgy.connection.close()
   })
 })
 
@@ -9127,6 +9353,200 @@ describe('agy 1.5.25+ autoReview approval metadata', () => {
     } finally {
       releaseSetConfig()
       connection.close()
+    }
+  })
+
+  it('tags agy skills from custom env HOME, .gemini/config/skills, .agent/skills, hidden probes, and cached resumes on ACP v1 (#7865)', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v1-agy-skills-'))
+    try {
+      const cwd = path.join(root, 'repo')
+      const home = path.join(root, 'custom-home')
+      const skillFixtures = [
+        {
+          dir: path.join(cwd, '.agent', 'skills', 'workspace-agent-skill'),
+          name: 'workspace-agent-skill',
+        },
+        {
+          dir: path.join(home, '.gemini', 'config', 'skills', 'profile-config-skill'),
+          name: 'profile-config-skill',
+        },
+        {
+          dir: path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills', 'builtin_helper'),
+          name: 'builtin-helper',
+        },
+      ]
+      for (const fixture of skillFixtures) {
+        await mkdir(fixture.dir, { recursive: true })
+        await writeFile(
+          path.join(fixture.dir, 'SKILL.md'),
+          `---\nname: ${fixture.name}\ndescription: Desc for ${fixture.name}\n---\nBody`,
+        )
+      }
+
+      const rawCommands = [
+        { name: 'workspace-agent-skill', description: 'workspace skill' },
+        { name: 'profile-config-skill', description: 'profile skill' },
+        { name: 'builtin-helper', description: 'builtin skill' },
+        { name: 'compact', description: 'exclusive slash command' },
+      ]
+
+      let nextId = 0
+      const fakeAgy = agent({ name: 'agy' })
+        .onRequest(methods.agent.initialize, () => ({
+          protocolVersion: 1,
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.6.1' },
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { close: {}, resume: {}, fork: {} },
+          },
+        }))
+        .onRequest(methods.agent.session.new, async (ctx) => {
+          const sessionId = `agy-s-${++nextId}`
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: rawCommands,
+            },
+          })
+          return { sessionId }
+        })
+        .onRequest(methods.agent.session.resume, async (ctx) => {
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: rawCommands,
+            },
+          })
+          return {}
+        })
+        .onRequest(methods.agent.session.fork, async (ctx) => {
+          const sessionId = `agy-fork-${++nextId}`
+          await ctx.client.notify(methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: rawCommands,
+            },
+          })
+          return { sessionId }
+        })
+        .onRequest(methods.agent.session.close, () => ({}))
+
+      const connection = AcpConnection.connect(inProcessTransport(fakeAgy), {
+        agentId: 'antigravity',
+        name: 'Google Antigravity',
+        env: { HOME: home },
+        log: () => {},
+        traffic: () => {},
+        ignored: () => {},
+        account: () => {},
+        agyTailReader: null,
+        agyCleaner: async () => {},
+      })
+      try {
+        await connection.initialize('1.0.0')
+
+        // 1. Hidden options probe session scans disk skills using hooks.env.HOME and tags commands.
+        const probe = await connection.newSession(cwd, { hidden: 'options' })
+        const probeTarget = threadTarget()
+        connection.register(probe.sessionId, probeTarget.target)
+        await vi.waitFor(() => {
+          const kinds = Object.fromEntries(
+            probeTarget.target.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          )
+          expect(kinds).toEqual({
+            'workspace-agent-skill': 'skill',
+            'profile-config-skill': 'skill',
+            'builtin-helper': 'skill',
+            compact: undefined,
+          })
+        })
+
+        // 2. Resuming a pre-registered session hits the warm cache and re-tags mid-resume commands
+        //    without emitting redundant updates once tagged.
+        const resumedId = 'agy-resumed-1'
+        const resumedBase = threadTarget()
+        const resumedSnapshots: unknown[] = []
+        const wrappedResumed: SessionTarget = {
+          ...resumedBase.target,
+          apply: (output) => {
+            for (const patch of output.patches) {
+              if (patch.op === 'session.update' && patch.changes.commands) {
+                resumedSnapshots.push(patch.changes.commands)
+              }
+            }
+            resumedBase.target.apply(output)
+          },
+        }
+        connection.register(resumedId, wrappedResumed)
+        await connection.resumeSession(resumedId, cwd)
+        expect(resumedSnapshots).toHaveLength(2)
+        expect(
+          Object.fromEntries(
+            resumedBase.target.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          ),
+        ).toEqual({
+          'workspace-agent-skill': 'skill',
+          'profile-config-skill': 'skill',
+          'builtin-helper': 'skill',
+          compact: undefined,
+        })
+
+        // 3. Hidden fork sessions also tag discovered skills.
+        const forked = await connection.forkSession(resumedId, cwd, { hidden: 'side' })
+        const forkedTarget = threadTarget()
+        connection.register(forked.sessionId, forkedTarget.target)
+        expect(
+          Object.fromEntries(
+            forkedTarget.target
+              .context()
+              .thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          ),
+        ).toEqual({
+          'workspace-agent-skill': 'skill',
+          'profile-config-skill': 'skill',
+          'builtin-helper': 'skill',
+          compact: undefined,
+        })
+      } finally {
+        connection.close()
+      }
+
+      // 4. Windows USERPROFILE in hooks.env is also honored for skill discovery.
+      const winConnection = AcpConnection.connect(inProcessTransport(fakeAgy), {
+        agentId: 'antigravity',
+        name: 'Google Antigravity',
+        platform: 'win32',
+        env: { USERPROFILE: home },
+        log: () => {},
+        traffic: () => {},
+        ignored: () => {},
+        account: () => {},
+        agyTailReader: null,
+      })
+      try {
+        await winConnection.initialize('1.0.0')
+        const opened = await winConnection.newSession(cwd)
+        const target = threadTarget()
+        winConnection.register(opened.sessionId, target.target)
+        await vi.waitFor(() => {
+          const kinds = Object.fromEntries(
+            target.target.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          )
+          expect(kinds).toEqual({
+            'workspace-agent-skill': 'skill',
+            'profile-config-skill': 'skill',
+            'builtin-helper': 'skill',
+            compact: undefined,
+          })
+        })
+      } finally {
+        winConnection.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
     }
   })
 })

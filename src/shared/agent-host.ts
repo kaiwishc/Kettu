@@ -10,6 +10,7 @@ import type {
   McpTerminalRow,
   McpTerminalTarget,
 } from './mcp-terminal'
+import type { SessionFailureReason } from './session-failure'
 import type { SkillTerminalRow } from './skill-terminal'
 // The contract between the renderer and the agent host, over the agent host port.
 
@@ -196,6 +197,7 @@ import type {
   MarketSkill,
   MarketSkillRepository,
   MarketSkills,
+  MarketSkillUsageResult,
   McpOAuth,
   SkillFilesResult,
   SkillSource,
@@ -296,6 +298,7 @@ import type {
   BranchGraphPage,
   BranchList,
   ChangedFile,
+  ChangeSelection,
   CommitDetails,
   FileDiff,
   GitOperation,
@@ -508,6 +511,8 @@ export interface ProviderBalance {
   label: string
   amount: number
   currency: string
+  /** Optional expiry timestamp in epoch ms when expiring credits or funds run out. */
+  expiresAt?: number | null
 }
 
 export interface AgentProvider {
@@ -1389,6 +1394,8 @@ export interface Project {
   scripts?: ProjectScript[]
   /** Project-level override for new sessions' default workspace; omitted when inheriting global. */
   worktreeDefault?: 'local' | 'worktree'
+  /** Project-level default repositories for multi-repo worktrees; omitted when using the default <= 8 rule. */
+  worktreeRepositories?: 'all' | string[]
 }
 
 /** One external folder suggested by a `.code-workspace` file in the project folder. */
@@ -1652,6 +1659,10 @@ export interface LastTurn {
   exitCode?: number
   /** The error's first line, for `failed` and `limit`. */
   error?: string
+  /** Allowlisted structured failure category when the turn failed, if reliably classified. */
+  failureReason?: SessionFailureReason
+  /** Explicit-source epoch ms when retrying is expected to succeed, for classified failures. */
+  retryAt?: number
   /** The window that stopped it, for `limit`. */
   limit?: LastTurnLimit
   /**
@@ -2227,6 +2238,10 @@ export interface HostContract {
   }
   // 批量检查已安装托管技能（catalog / github / kettu）的上游更新。
   'market.checkSkillUpdates': { params: { ids?: string[] }; result: SkillUpdatesResult }
+  // Returns tracked Skill last-used timestamps and recent 7-day rollbackable Skill updates.
+  'market.skillUsage': { params: void; result: MarketSkillUsageResult }
+  // Rolls back a recently updated Skill to its previous version on disk.
+  'market.rollBackSkill': { params: { id: string }; result: MarketSkill }
   // 读取 Kettu 内置 kettu-* 技能列表、启停状态及文件内容。
   'market.builtinSkills': { params: void; result: BuiltinSkillsResult }
   // 列出当前主机各 Agent 终端 CLI 目录的受管 Skills 软链同步状态。
@@ -3715,7 +3730,13 @@ export interface HostContract {
     result: GitOperation
   }
   // Puts the files back as HEAD has them; an untracked or added file is removed.
-  'git.discardChanges': { params: { projectPath: string; paths: string[] }; result: GitOperation }
+  // `entries` identifies exact `(path, status)` records so same-path entries such as a staged
+  // deletion paired with an untracked file are never confused; `paths` alone is refused when
+  // ambiguous.
+  'git.discardChanges': {
+    params: { projectPath: string; paths?: string[]; entries?: ChangeSelection[] }
+    result: GitOperation
+  }
   // Lists stash entries, newest first (`stash@{0}` first).
   'git.stashes': { params: { projectPath: string }; result: StashEntry[] }
   // Saves working tree changes onto the stash stack.
@@ -3805,12 +3826,19 @@ export interface HostContract {
   'files.watch': { params: { projectPath: string }; result: void }
   'files.unwatch': { params: { projectPath: string }; result: void }
   // A folder's direct children, for an ignored folder that `files.list` leaves unread.
-  'files.listFolder': { params: { projectPath: string; path: string }; result: FolderList }
+  // Optional `sessionId` allows read-only access inside directories granted to that session's Bot.
+  'files.listFolder': {
+    params: { projectPath: string; path: string; sessionId?: string }
+    result: FolderList
+  }
   // Lightweight existence and kind check for a relative path strictly inside the project root.
-  'files.stat': { params: { projectPath: string; path: string }; result: ProjectPathStat | null }
+  'files.stat': {
+    params: { projectPath: string; path: string; sessionId?: string }
+    result: ProjectPathStat | null
+  }
   // `asText` reads a media file as any other file, as an SVG's source.
   'files.read': {
-    params: { projectPath: string; path: string; asText?: boolean }
+    params: { projectPath: string; path: string; asText?: boolean; sessionId?: string }
     result: FileContent
     deviceResult: DeviceFileContent
   }
@@ -3888,9 +3916,10 @@ export interface HostContract {
   }
   // The same file and check for a paired device's remote host, which streams it from the real
   // path in the answer; main is granted nothing, and a window is refused. Without `sessionId`,
-  // only a file in the project is let through, as for `files.read`.
+  // only a file in the project is let through, as for `files.read`. Optional `grantSessionId`
+  // authorizes reading from a directory granted to that session's Bot without weakening containment.
   'media.authorize': {
-    params: { projectPath: string; path: string; sessionId?: string }
+    params: { projectPath: string; path: string; sessionId?: string; grantSessionId?: string }
     result: MediaAuthorization
   }
   // `dayStarts`: the periods to sum, local days or a day's hours, as n + 1 ascending boundaries.
@@ -4659,6 +4688,8 @@ export const HOST_METHODS = [
   'market.previewLocalSkill',
   'market.importExternalSkill',
   'market.checkSkillUpdates',
+  'market.skillUsage',
+  'market.rollBackSkill',
   'market.builtinSkills',
   'market.skillTerminal',
   'market.setSkillTerminal',

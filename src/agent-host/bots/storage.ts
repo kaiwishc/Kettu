@@ -15,6 +15,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import path from 'node:path'
+import { isValidBaseRef, normalizeWorktreeBaseBranch } from '@shared/branch-name'
 import {
   AVATAR_PACK_MAX_IMAGE_BYTES,
   AVATAR_PACK_STATES,
@@ -92,7 +93,7 @@ import { parseBotDelivery } from '@shared/bot-delivery'
 import { isBotChannelReplyLength, type BotChannelReplyLength } from '@shared/plugin-bot-channels'
 import { isWorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
-import { isPermissionScope } from '@shared/routines'
+import { isPermissionScope, isRoutineReportPolicy } from '@shared/routines'
 import { invalidParams, notFound } from '../errors'
 import { isAbsolutePath, isInside, samePath } from '../paths'
 import { writeFileAtomic, type LogFn } from '../storage'
@@ -1338,10 +1339,19 @@ function parseRequest(raw: unknown): BotRequest | null {
   ) {
     return null
   }
-  const source =
-    typeof o.source === 'object' && o.source !== null
+  let source: BotRequest['source'] =
+    typeof o.source === 'object' && o.source !== null && !Array.isArray(o.source)
       ? (o.source as BotRequest['source'])
       : { kind: 'main' as const }
+  if (
+    'reportPolicy' in source &&
+    source.reportPolicy !== undefined &&
+    !isRoutineReportPolicy(source.reportPolicy)
+  ) {
+    const rest = { ...source }
+    delete rest.reportPolicy
+    source = rest
+  }
   const platform =
     o.targetPlatform === 'darwin' || o.targetPlatform === 'win32' || o.targetPlatform === 'linux'
       ? o.targetPlatform
@@ -1390,6 +1400,12 @@ function parseRequest(raw: unknown): BotRequest | null {
     o.repositories.length > 0 &&
     o.repositories.every((item) => typeof item === 'string' && item.trim() !== '')
       ? { repositories: o.repositories.map((item) => item.trim()) }
+      : {}),
+    ...(typeof o.baseBranch === 'string' && isValidBaseRef(o.baseBranch.trim())
+      ? { baseBranch: o.baseBranch.trim() }
+      : {}),
+    ...(typeof o.worktreeBase === 'string' && normalizeWorktreeBaseBranch(o.worktreeBase) !== null
+      ? { worktreeBase: normalizeWorktreeBaseBranch(o.worktreeBase) }
       : {}),
     branch: typeof o.branch === 'string' ? o.branch : null,
     sessionId: typeof o.sessionId === 'string' ? o.sessionId : null,

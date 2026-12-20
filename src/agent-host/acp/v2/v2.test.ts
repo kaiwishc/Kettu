@@ -3008,6 +3008,105 @@ describe('DualAcpConnection protocol negotiation', () => {
     }
   })
 
+  it('preserves Antigravity and CodeBuddy router flags on transient readHelp timeout and updates live via _kettu/router_capabilities over ACP v2 (#7855)', async () => {
+    let agyClient: {
+      notify: (method: `_${string}`, params?: unknown) => Promise<void>
+    } | null = null
+    const forkMetas: Array<Record<string, unknown> | undefined> = []
+    const ignored: string[] = []
+    let forkSeq = 0
+
+    const agyApp = v2Agent({ name: 'agy-v2-pending' })
+      .onRequest(v2Methods.agent.initialize, (ctx) => {
+        agyClient = ctx.client
+        return {
+          protocolVersion: 2,
+          info: { name: 'Antigravity ACP Server', version: '1.6.1' },
+          capabilities: { session: { fork: {} } },
+          _meta: {
+            'sh.kettu/session-flag-pending': '--dangerously-skip-permissions',
+            'sh.kettu/session-args-pending': ['--app-data-dir'],
+          },
+        }
+      })
+      .onRequest(v2Methods.agent.session.fork, (ctx) => {
+        forkMetas.push(ctx.params._meta as Record<string, unknown> | undefined)
+        return { sessionId: `agy-v2-f-${++forkSeq}`, configOptions: [] }
+      })
+
+    const agyConn = AcpV2Connection.connect(inProcessTransport(agyApp), {
+      agentId: 'antigravity',
+      name: 'Google Antigravity',
+      traffic: () => {},
+      account: () => {},
+      ignored: (_id, detail) => ignored.push(detail),
+      log: () => {},
+      agyAppDataDir: async (id) => (id === 'ide-v2' ? 'antigravity' : 'antigravity-cli'),
+    })
+    try {
+      await agyConn.initialize('0.1.85')
+      expect(agyConn.offersFullAccess?.()).toBe(true)
+
+      await agyConn.forkSession('ide-v2', '/repo', { fullAccess: true })
+      expect(forkMetas[0]).toEqual({
+        'sh.kettu/session-args': { '--app-data-dir': 'antigravity' },
+        'sh.kettu/session-flag': true,
+      })
+
+      await agyClient!.notify('_kettu/router_capabilities', {
+        'sh.kettu/session-flag': null,
+        'sh.kettu/session-args': [],
+      })
+      await vi.waitFor(() => {
+        expect(agyConn.offersFullAccess?.()).toBe(false)
+      })
+      expect(ignored).toEqual([])
+
+      await agyConn.forkSession('ide-v2', '/repo', { fullAccess: true })
+      expect(forkMetas[1]).toBeUndefined()
+    } finally {
+      agyConn.close()
+    }
+
+    let cbClient: {
+      notify: (method: `_${string}`, params?: unknown) => Promise<void>
+    } | null = null
+    const cbApp = v2Agent({ name: 'codebuddy-v2-pending' }).onRequest(
+      v2Methods.agent.initialize,
+      (ctx) => {
+        cbClient = ctx.client
+        return {
+          protocolVersion: 2,
+          info: { name: 'CodeBuddy', version: '2.191.1' },
+          capabilities: { session: {} },
+          _meta: { 'sh.kettu/session-flag-pending': '--no-session-persistence' },
+        }
+      },
+    )
+    const cbConn = AcpV2Connection.connect(inProcessTransport(cbApp), {
+      agentId: 'codebuddy',
+      name: 'Codebuddy Code',
+      traffic: () => {},
+      account: () => {},
+      ignored: () => {},
+      log: () => {},
+    })
+    try {
+      await cbConn.initialize('0.1.85')
+      expect(cbConn.unpromptedSessions).toBe(true)
+
+      await cbClient!.notify('_kettu/router_capabilities', {
+        'sh.kettu/session-flag': null,
+        'sh.kettu/session-args': [],
+      })
+      await vi.waitFor(() => {
+        expect(cbConn.unpromptedSessions).toBe(false)
+      })
+    } finally {
+      cbConn.close()
+    }
+  })
+
   it('enables unprompted option probing for Devin over ACP v2 when session.delete is advertised (#6684)', async () => {
     const deletedSessions: string[] = []
     const closedSessions: string[] = []
@@ -3750,7 +3849,7 @@ describe('DualAcpConnection protocol negotiation', () => {
     }
   })
 
-  it('tags agy type=command skills via disk scan across setup backfill, updates, and hooks.env.HOME', async () => {
+  it('tags agy type=command skills via disk scan across setup backfill, updates, subagents, hidden probes, and hooks.env.HOME (#7865)', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v2-skills-'))
     try {
       const cwd = path.join(root, 'repo')
@@ -3760,6 +3859,11 @@ describe('DualAcpConnection protocol negotiation', () => {
         path.join(cwd, '.gemini', 'config', 'skills', 'agy-local', 'SKILL.md'),
         '---\nname: agy-local\ndescription: Agy workspace config skill\n---\nBody',
       )
+      await mkdir(path.join(cwd, '.agent', 'skills', 'agy-agent-dir'), { recursive: true })
+      await writeFile(
+        path.join(cwd, '.agent', 'skills', 'agy-agent-dir', 'SKILL.md'),
+        '---\nname: agy-agent-dir\ndescription: Agy workspace .agent skill\n---\nBody',
+      )
       await mkdir(path.join(home, '.gemini', 'config', 'skills', 'agy-global'), { recursive: true })
       await writeFile(
         path.join(home, '.gemini', 'config', 'skills', 'agy-global', 'SKILL.md'),
@@ -3767,6 +3871,7 @@ describe('DualAcpConnection protocol negotiation', () => {
       )
 
       let clientCtx: { notify: (method: string, params: unknown) => Promise<void> } | null = null
+      let newCount = 0
       const app = v2Agent({ name: 'antigravity' })
         .onRequest(v2Methods.agent.initialize, () => ({
           protocolVersion: 2,
@@ -3776,9 +3881,10 @@ describe('DualAcpConnection protocol negotiation', () => {
         .onRequest(v2Methods.agent.session.new, (ctx) => {
           clientCtx = ctx.client
           return {
-            sessionId: 's-antigravity',
+            sessionId: `s-antigravity-${++newCount}`,
             availableCommands: [
               { name: 'agy-local', description: 'local', type: 'command' },
+              { name: 'agy-agent-dir', description: 'agent dir', type: 'command' },
               { name: 'agy-global', description: 'global', type: 'command' },
               { name: 'plan', description: 'builtin cmd', type: 'command' },
             ],
@@ -3791,6 +3897,16 @@ describe('DualAcpConnection protocol negotiation', () => {
             availableCommands: [
               { name: 'agy-global', description: 'global', type: 'command' },
               { name: 'compact', description: 'builtin cmd', type: 'command' },
+            ],
+          }
+        })
+        .onRequest(v2Methods.agent.session.fork, (ctx) => {
+          clientCtx = ctx.client
+          return {
+            sessionId: 's-antigravity-fork',
+            availableCommands: [
+              { name: 'agy-global', description: 'global', type: 'command' },
+              { name: 'plan', description: 'builtin cmd', type: 'command' },
             ],
           }
         })
@@ -3807,7 +3923,12 @@ describe('DualAcpConnection protocol negotiation', () => {
           const actual = Object.fromEntries(
             context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
           )
-          expect(actual).toEqual({ 'agy-local': 'skill', 'agy-global': 'skill', plan: undefined })
+          expect(actual).toEqual({
+            'agy-local': 'skill',
+            'agy-agent-dir': 'skill',
+            'agy-global': 'skill',
+            plan: undefined,
+          })
         })
 
         await clientCtx!.notify(v2Methods.client.session.update, {
@@ -3827,6 +3948,57 @@ describe('DualAcpConnection protocol negotiation', () => {
           expect(actual).toEqual({ 'agy-global': 'skill', compact: undefined })
         })
 
+        // Registered subagents inherit their parent session's cwd for skill tagging.
+        await clientCtx!.notify(v2Methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'subagent_update',
+            sessionId: 's-child',
+          },
+        })
+        const childTarget = makeTarget()
+        conn.register('s-child', childTarget.target)
+        await clientCtx!.notify(v2Methods.client.session.update, {
+          sessionId: 's-child',
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [
+              { name: 'agy-local', description: 'local', type: 'command' },
+              { name: 'plan', description: 'cmd', type: 'command' },
+            ],
+          },
+        })
+        await vi.waitFor(() => {
+          const actual = Object.fromEntries(
+            childTarget.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          )
+          expect(actual).toEqual({ 'agy-local': 'skill', plan: undefined })
+        })
+
+        // Hidden probe and fork sessions also tag discovered skills.
+        const hiddenProbe = await conn.newSession(cwd, { hidden: 'options' })
+        const hiddenTarget = makeTarget()
+        conn.register(hiddenProbe.sessionId, hiddenTarget.target)
+        expect(
+          Object.fromEntries(
+            hiddenTarget.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          ),
+        ).toEqual({
+          'agy-local': 'skill',
+          'agy-agent-dir': 'skill',
+          'agy-global': 'skill',
+          plan: undefined,
+        })
+
+        const forked = await conn.forkSession(sessionId, cwd)
+        const forkTarget = makeTarget()
+        conn.register(forked.sessionId, forkTarget.target)
+        expect(
+          Object.fromEntries(
+            forkTarget.context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          ),
+        ).toEqual({ 'agy-global': 'skill', plan: undefined })
+
         const emptyId = 's-empty-antigravity'
         const emptyTarget = makeTarget()
         await conn.resumeSession(emptyId, cwd)
@@ -3840,7 +4012,7 @@ describe('DualAcpConnection protocol negotiation', () => {
     }
   })
 
-  it('backfills buffered v2 available_commands_update for agy when resumeSession hits an existing disk cache', async () => {
+  it('re-tags mid-resume v2 commands once when resumeSession hits an existing disk cache (#7865)', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v2-skills-cache-'))
     try {
       const cwd = path.join(root, 'repo')
@@ -3910,13 +4082,15 @@ describe('DualAcpConnection protocol negotiation', () => {
         }
         conn.register('s-2', wrappedTarget)
         await conn.resumeSession('s-2', cwd)
-        expect(appliedSnapshots[0]).toEqual([
-          { name: 'cached-skill', description: 'skill' },
-          { name: 'plan', description: 'cmd' },
-        ])
-        expect(appliedSnapshots[1]).toEqual([
-          { name: 'cached-skill', description: 'skill', kind: 'skill' },
-          { name: 'plan', description: 'cmd' },
+        expect(appliedSnapshots).toEqual([
+          [
+            { name: 'cached-skill', description: 'skill' },
+            { name: 'plan', description: 'cmd' },
+          ],
+          [
+            { name: 'cached-skill', description: 'skill', kind: 'skill' },
+            { name: 'plan', description: 'cmd' },
+          ],
         ])
         expect(secondTarget.context().thread.session.commands).toEqual([
           { name: 'cached-skill', description: 'skill', kind: 'skill' },
@@ -3928,5 +4102,120 @@ describe('DualAcpConnection protocol negotiation', () => {
     } finally {
       await rm(root, { recursive: true, force: true })
     }
+  })
+
+  it('strips leaked Antigravity <SYSTEM_MESSAGE> blocks in ACP v2 streaming, whole messages, and replay only for Antigravity (#7856)', async () => {
+    const leaked = [
+      'user',
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.',
+      '',
+      '<SYSTEM_MESSAGE>',
+      '[Message] timestamp=2026-12-07T13:37:52Z sender=s-v2/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished',
+      '</SYSTEM_MESSAGE>',
+    ].join('\n')
+    const fencedExample = ['```text', leaked, '```'].join('\n')
+
+    async function runWithAgent(agentId: 'antigravity' | 'gemini') {
+      let promptCalls = 0
+      const app = v2Agent({ name: 'ACP v2 Test Agent' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'ACP v2 Test Agent', version: '2.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({ sessionId: 's-v2-sys' }))
+        .onRequest(v2Methods.agent.session.resume, async (ctx) => {
+          if (ctx.params.replayFrom) {
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: {
+                sessionUpdate: 'agent_message',
+                messageId: 'm-replay',
+                content: [{ type: 'text', text: `Replayed text.\n${leaked}` }],
+              },
+            })
+            await ctx.client.notify(v2Methods.client.session.update, {
+              sessionId: ctx.params.sessionId,
+              update: { sessionUpdate: 'replay_complete' },
+            })
+          }
+          return {}
+        })
+        .onRequest(v2Methods.agent.session.prompt, async (ctx) => {
+          promptCalls += 1
+          const call = promptCalls
+          setTimeout(() => {
+            void (async () => {
+              if (call === 1) {
+                const payload = `Done:\n${fencedExample}\n${leaked}`
+                for (let i = 0; i < payload.length; i += 9) {
+                  await ctx.client.notify(v2Methods.client.session.update, {
+                    sessionId: ctx.params.sessionId,
+                    update: {
+                      sessionUpdate: 'agent_message_chunk',
+                      messageId: 'm-1',
+                      content: { type: 'text', text: payload.slice(i, i + 9) },
+                    },
+                  })
+                }
+              } else {
+                await ctx.client.notify(v2Methods.client.session.update, {
+                  sessionId: ctx.params.sessionId,
+                  update: {
+                    sessionUpdate: 'agent_message',
+                    messageId: 'm-2',
+                    content: [{ type: 'text', text: `Whole message.\n${leaked}` }],
+                  },
+                })
+              }
+              await ctx.client.notify(v2Methods.client.session.update, {
+                sessionId: ctx.params.sessionId,
+                update: { sessionUpdate: 'state_update', state: 'idle', stopReason: 'end_turn' },
+              })
+            })()
+          }, 0)
+          return { messageId: `u-${call}` }
+        })
+
+      const state = makeTarget()
+      const { hooks } = makeHooks({ agentId })
+      const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+      try {
+        await conn.initialize('2.0.0')
+        const { sessionId } = await conn.newSession('/repo')
+        conn.register(sessionId, state.target)
+        await conn.prompt(sessionId, [{ type: 'text', text: 'turn 1' }])
+        await conn.prompt(sessionId, [{ type: 'text', text: 'turn 2' }])
+
+        const replayState = makeTarget()
+        const replayTarget: SessionTarget = {
+          ...replayState.target,
+          context: () => ({ ...replayState.target.context(), replaying: true }),
+        }
+        conn.register('s-v2-replay', replayTarget)
+        await conn.loadSession('s-v2-replay', '/repo')
+
+        const markdowns = (t: ReturnType<typeof makeTarget>) =>
+          t
+            .entries()
+            .filter((e): e is Extract<typeof e, { kind: 'agent' }> => e.kind === 'agent')
+            .map((e) => e.markdown)
+
+        return { live: markdowns(state), replay: markdowns(replayState) }
+      } finally {
+        conn.close()
+      }
+    }
+
+    const agyResult = await runWithAgent('antigravity')
+    expect(agyResult.live).toEqual([`Done:\n${fencedExample}`, 'Whole message.'])
+    expect(agyResult.replay).toEqual(['Replayed text.'])
+
+    const geminiResult = await runWithAgent('gemini')
+    expect(geminiResult.live).toEqual([
+      `Done:\n${fencedExample}\n${leaked}`,
+      `Whole message.\n${leaked}`,
+    ])
+    expect(geminiResult.replay).toEqual([`Replayed text.\n${leaked}`])
   })
 })

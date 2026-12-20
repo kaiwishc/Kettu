@@ -34,6 +34,7 @@ import {
 import { toast } from '@renderer/components/ui/toast'
 import { BotAvatar } from '@renderer/features/bots/bot-avatar'
 import { BotFigureMark } from '@renderer/features/bots/bot-figure'
+import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import { errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
 import {
@@ -44,7 +45,10 @@ import {
 import { useBotsStore } from '@renderer/stores/bots'
 import { useHostScope } from '@renderer/stores/host-scope'
 import { openBotEditor, setMarketplaceTab } from '@renderer/stores/view'
+import { LocalCatalogOffCard } from './catalog-off-card'
+import { formatPublisherLabel } from './discover-model'
 import { GetPill } from './discover-views'
+import { PublisherField } from './market-card'
 import { matchesText } from './model'
 import './avatar-packs.css'
 
@@ -296,7 +300,12 @@ export function CommunityAvatarPackCard({
         {item.description && <div className="mx-ap-card__desc">{item.description}</div>}
         <div className="mx-ap-card__meta">
           <span>
-            {item.official ? 'Kettu' : `@${item.handle}`} ·{' '}
+            <PublisherField
+              name={formatPublisherLabel(item.handle, item.official)}
+              verified={item.official}
+              size={12}
+            />
+            {' · '}
             {t('appearance.packFacts', { avatars: sampleCount, states: stateCount })}
           </span>
         </div>
@@ -640,11 +649,11 @@ export function InstalledAvatarPacksSection({
 
   return (
     <section className="mx-igroup">
-      <div className="mx-group__head">
+      <div className="mx-igroup__head">
         <h2>{t('appearance.avatarPacksHeading')}</h2>
-        <span className="mx-group__n">{filtered.length}</span>
+        <span className="mx-igroup__n">{filtered.length}</span>
         {!compact && !isWeb && scope.hostId === null && (
-          <span className="mx-group__end">
+          <div className="mx-igroup__acts">
             <Button
               size="sm"
               variant="secondary"
@@ -653,7 +662,7 @@ export function InstalledAvatarPacksSection({
             >
               {t('appearance.installFromFolder')}
             </Button>
-          </span>
+          </div>
         )}
       </div>
 
@@ -712,25 +721,35 @@ export function InstalledAvatarPacksSection({
   )
 }
 
-type AppearanceFilter = 'all' | 'themes' | 'avatars'
+export type AppearanceFilter = 'all' | 'themes' | 'avatars'
 
 /** Discover › Appearance view with All / Themes / Bot avatars sub-filter bar. */
 export function AppearanceDiscoverView({
   communityAvatarPacks,
   themesCount,
   themesContent,
+  filter,
+  onFilterChange,
 }: {
   communityAvatarPacks: CommunityItem[]
   themesCount: number
   themesContent: ReactNode
+  filter?: AppearanceFilter
+  onFilterChange?: (next: AppearanceFilter) => void
 }) {
   const { t } = useTranslation('marketplace')
   const scope = useHostScope()
+  const catalogOff = useMarketplaceCatalogOffHere()
   const hKey = avatarPackHostKey(scope.hostId)
   const installedPacks = useAvatarPacksStore((s) => s.packsByHost[hKey] ?? EMPTY_AVATAR_PACKS)
   const refresh = useAvatarPacksStore((s) => s.refresh)
   const installMarketplace = useAvatarPacksStore((s) => s.installMarketplace)
-  const [sub, setSub] = useState<AppearanceFilter>('all')
+  const [localSub, setLocalSub] = useState<AppearanceFilter>('all')
+  const sub = filter ?? localSub
+  const setSub = (next: AppearanceFilter) => {
+    setLocalSub(next)
+    onFilterChange?.(next)
+  }
   const [busyId, setBusyId] = useState<string | null>(null)
   const [detailPack, setDetailPack] = useState<InstalledAvatarPack | null>(null)
   const [applyTarget, setApplyTarget] = useState<{
@@ -801,6 +820,8 @@ export function AppearanceDiscoverView({
         <span className="mx-ap-subnote">{t('appearance.subNote')}</span>
       </div>
 
+      {showThemes && themesContent}
+
       {showAvatars && (
         <section className="mx-dsec">
           <div className="mx-sechead">
@@ -826,33 +847,36 @@ export function AppearanceDiscoverView({
                 )
               })}
             </div>
-          ) : installedPacks.length > 0 ? (
-            <div className="mx-ap-grid">
-              {installedPacks.map((pack) => (
-                <InstalledAvatarPackCard
-                  key={pack.id}
-                  pack={pack}
-                  usedCount={0}
-                  hostId={scope.hostId}
-                  onOpenDetail={() => setDetailPack(pack)}
-                  onApply={() => {
-                    const first = pack.avatars[0]
-                    if (first) setApplyTarget({ pack, avatar: first })
-                  }}
-                  onRemove={() => setMarketplaceTab('installed', 'themes')}
-                />
-              ))}
-            </div>
           ) : (
-            <div className="mx-ap-note">
-              <Icon icon={InformationCircleIcon} size={14} />
-              <span>{t('appearance.emptyDiscover')}</span>
-            </div>
+            <>
+              {catalogOff && <LocalCatalogOffCard />}
+              {installedPacks.length > 0 ? (
+                <div className="mx-ap-grid" style={catalogOff ? { marginTop: 16 } : undefined}>
+                  {installedPacks.map((pack) => (
+                    <InstalledAvatarPackCard
+                      key={pack.id}
+                      pack={pack}
+                      usedCount={0}
+                      hostId={scope.hostId}
+                      onOpenDetail={() => setDetailPack(pack)}
+                      onApply={() => {
+                        const first = pack.avatars[0]
+                        if (first) setApplyTarget({ pack, avatar: first })
+                      }}
+                      onRemove={() => setMarketplaceTab('installed', 'themes')}
+                    />
+                  ))}
+                </div>
+              ) : !catalogOff ? (
+                <div className="mx-ap-note">
+                  <Icon icon={InformationCircleIcon} size={14} />
+                  <span>{t('appearance.emptyDiscover')}</span>
+                </div>
+              ) : null}
+            </>
           )}
         </section>
       )}
-
-      {showThemes && themesContent}
 
       <AvatarPackDetailDialog
         pack={detailPack}

@@ -289,7 +289,15 @@ export type AppCommand =
   /** Kettu was started again to debug, while this run is a normal one. */
   | { kind: 'confirm-debug-restart' }
   | { kind: 'toggle-sidebar' }
-  | { kind: 'open-session'; sessionId: string; entryId?: string }
+  | {
+      kind: 'open-session'
+      sessionId: string
+      entryId?: string
+      hostId?: string
+      fromDeepLink?: boolean
+    }
+  /** Read-only navigation to an already-registered project from a `kettu://project` deep link. */
+  | { kind: 'open-project-target'; path?: string; id?: string; hostId?: string }
   | { kind: 'open-overview-request'; sessionId: string; entryId: string; enlarge?: boolean }
   | { kind: 'open-task'; taskId: string }
   | { kind: 'open-routines' }
@@ -535,8 +543,8 @@ export interface IpcInvokeContract {
   'report:crash-notice': { args: []; result: number | null }
   'report:dismiss-crash-notice': { args: []; result: void }
   'shell:show-data-folder': { args: []; result: void }
-  'shell:show-item': { args: [path: string]; result: void }
-  'shell:open-file': { args: [path: string]; result: void }
+  'shell:show-item': { args: [path: string, withinRoot?: string]; result: void }
+  'shell:open-file': { args: [path: string, withinRoot?: string]; result: void }
   'editors:list': { args: []; result: EditorList }
   // `editorId`: one `editors:list` gave; `path`: an existing file or folder, absolute.
   'editors:open': { args: [editorId: string, path: string]; result: void }
@@ -1839,10 +1847,10 @@ export interface KettuApi {
   }
   shell: {
     showDataFolder(): Promise<void>
-    /** Shows a file or folder in the system file manager; the path must be absolute. */
-    showItem(path: string): Promise<void>
-    /** Opens an existing local regular file in the system's default app; the path must be absolute. */
-    openFile(path: string): Promise<void>
+    /** Shows a file or folder in the system file manager; optional `withinRoot` enforces canonical containment. */
+    showItem(path: string, withinRoot?: string): Promise<void>
+    /** Opens an existing local regular file in the system's default app; optional `withinRoot` enforces canonical containment. */
+    openFile(path: string, withinRoot?: string): Promise<void>
   }
   /** Open in editor: the code editors on this computer, which main finds and starts by id. */
   editors: {

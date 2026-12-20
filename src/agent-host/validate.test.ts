@@ -1562,6 +1562,13 @@ describe('createValidators', () => {
       projectPath: '/p',
       path: 'dist',
     })
+    expect(listFolder({ projectPath: '/p', path: 'dist', sessionId: 'bot-s1' })).toEqual({
+      projectPath: '/p',
+      path: 'dist',
+      sessionId: 'bot-s1',
+    })
+    rejects(() => listFolder({ projectPath: '/p', path: 'dist', sessionId: '' }))
+    rejects(() => listFolder({ projectPath: '/p', path: 'dist', sessionId: 42 }))
     rejects(() => listFolder({ projectPath: '/p' }))
     rejects(() => listFolder({ projectPath: '/p', path: '' }))
     rejects(() => listFolder({ projectPath: '/p', path: '/etc' }))
@@ -1574,6 +1581,12 @@ describe('createValidators', () => {
       projectPath: '/p',
       path: 'docs/报告.md',
     })
+    expect(stat({ projectPath: '/p', path: 'docs/报告.md', sessionId: 'bot-s1' })).toEqual({
+      projectPath: '/p',
+      path: 'docs/报告.md',
+      sessionId: 'bot-s1',
+    })
+    rejects(() => stat({ projectPath: '/p', path: 'docs/报告.md', sessionId: '' }))
     rejects(() => stat({ projectPath: '/p' }))
     rejects(() => stat({ projectPath: '/p', path: '' }))
     rejects(() => stat({ projectPath: '/p', path: '/etc/passwd' }))
@@ -1592,6 +1605,13 @@ describe('createValidators', () => {
       projectPath: '/p',
       path: 'src/a.ts',
     })
+    expect(read({ projectPath: '/p', path: 'src/a.ts', sessionId: 'bot-s1' })).toEqual({
+      projectPath: '/p',
+      path: 'src/a.ts',
+      sessionId: 'bot-s1',
+    })
+    rejects(() => read({ projectPath: '/p', path: 'src/a.ts', sessionId: '' }))
+    rejects(() => read({ projectPath: '/p', path: 'src/a.ts', sessionId: 99 }))
     expect(read({ projectPath: '/p', path: 'logo.svg', asText: true })).toEqual({
       projectPath: '/p',
       path: 'logo.svg',
@@ -1648,6 +1668,13 @@ describe('createValidators', () => {
       path: '/a.png',
       sessionId: 's',
     })
+    expect(authorize({ projectPath: '/p', path: 'deck.pptx', grantSessionId: 'bot-s1' })).toEqual({
+      projectPath: '/p',
+      path: 'deck.pptx',
+      grantSessionId: 'bot-s1',
+    })
+    rejects(() => authorize({ projectPath: '/p', path: 'deck.pptx', grantSessionId: '' }))
+    rejects(() => authorize({ projectPath: '/p', path: 'deck.pptx', grantSessionId: 5 }))
     rejects(() => authorize({ projectPath: '/p', path: 'a.png', sessionId: 3 }))
     rejects(() => authorize({ projectPath: '/p', path: 'a.png', sessionId: '' }))
     rejects(() => authorize({ projectPath: '/p', path: 'a\0b.png' }))
@@ -1885,6 +1912,34 @@ describe('routine requests', () => {
       changes: { inheritBotAgent: false },
     })
     rejects(() => posix['routines.update']({ routineId, changes: { inheritBotAgent: 1 } }))
+
+    expect(posix['routines.create'](draft)).not.toHaveProperty('reportPolicy')
+    expect(posix['routines.create']({ ...draft, reportPolicy: 'always' })).toMatchObject({
+      reportPolicy: 'always',
+    })
+    expect(posix['routines.create']({ ...draft, reportPolicy: 'on_error' })).toMatchObject({
+      reportPolicy: 'on_error',
+    })
+    expect(posix['routines.create']({ ...draft, reportPolicy: 'never' })).toMatchObject({
+      reportPolicy: 'never',
+    })
+    rejects(() => posix['routines.create']({ ...draft, reportPolicy: 'silent' }))
+    rejects(() => posix['routines.create']({ ...draft, reportPolicy: null }))
+    rejects(() => posix['routines.create']({ ...draft, reportPolicy: false }))
+    expect(posix['routines.update']({ routineId, changes: { reportPolicy: 'on_error' } })).toEqual({
+      routineId,
+      changes: { reportPolicy: 'on_error' },
+    })
+    expect(posix['routines.update']({ routineId, changes: { reportPolicy: 'never' } })).toEqual({
+      routineId,
+      changes: { reportPolicy: 'never' },
+    })
+    expect(posix['routines.update']({ routineId, changes: { reportPolicy: 'always' } })).toEqual({
+      routineId,
+      changes: { reportPolicy: 'always' },
+    })
+    rejects(() => posix['routines.update']({ routineId, changes: { reportPolicy: 'invalid' } }))
+    rejects(() => posix['routines.update']({ routineId, changes: { reportPolicy: null } }))
   })
 
   it('validates optional schedule.timeZone on routine create and update (#5979)', () => {
@@ -4066,6 +4121,89 @@ describe('worktree requests', () => {
       text: 'Use dark theme tokens too',
       attachments: [{ kind: 'image', name: 'mock.png', dataUrl: 'data:image/png;base64,AA==' }],
     })
+    // #7074: optionalStepInputAttachments must preserve valid attachmentId and reject unsafe ids.
+    expect(
+      posix['tasks.triggerInput']({
+        taskId: 't-0123456789ab',
+        stepId: 'brief',
+        attachments: [
+          {
+            kind: 'file',
+            name: ' brief.txt ',
+            mimeType: 'text/plain',
+            attachmentId: '550e8400-e29b-41d4-a716-446655440000',
+          },
+        ],
+      }),
+    ).toEqual({
+      taskId: 't-0123456789ab',
+      stepId: 'brief',
+      attachments: [
+        {
+          kind: 'file',
+          name: 'brief.txt',
+          mimeType: 'text/plain',
+          attachmentId: '550e8400-e29b-41d4-a716-446655440000',
+        },
+      ],
+    })
+    expect(
+      posix['tasks.retriggerStep']({
+        taskId: 't-0123456789ab',
+        stepId: 'build',
+        attachments: [
+          {
+            kind: 'file',
+            name: 'brief.txt',
+            mimeType: 'text/plain',
+            attachmentId: 'att_7074-ok',
+          },
+        ],
+      }),
+    ).toEqual({
+      taskId: 't-0123456789ab',
+      stepId: 'build',
+      attachments: [
+        {
+          kind: 'file',
+          name: 'brief.txt',
+          mimeType: 'text/plain',
+          attachmentId: 'att_7074-ok',
+        },
+      ],
+    })
+    for (const badId of [
+      '',
+      '   ',
+      '../secret',
+      'nested/id',
+      'win\\id',
+      'id\0null',
+      'has space',
+      'a'.repeat(129),
+    ]) {
+      rejects(() =>
+        posix['tasks.retriggerStep']({
+          taskId: 't-0123456789ab',
+          stepId: 'build',
+          attachments: [{ kind: 'file', name: 'brief.txt', attachmentId: badId }],
+        }),
+      )
+    }
+    rejects(() =>
+      posix['tasks.triggerInput']({
+        taskId: 't-0123456789ab',
+        stepId: 'brief',
+        attachments: [{ kind: 'file', name: 'brief\0.txt', path: '/repo/brief.txt' }],
+      }),
+    )
+    rejects(() =>
+      posix['tasks.triggerInput']({
+        taskId: 't-0123456789ab',
+        stepId: 'brief',
+        attachments: [{ kind: 'file', name: 'brief.txt', path: '/repo/brief\0.txt' }],
+      }),
+    )
     rejects(() =>
       posix['tasks.start']({
         projectPath: '/repo',
@@ -4761,6 +4899,26 @@ describe('worktree requests', () => {
       posix['autofix.toggle']({
         projectPath: '/p',
         pr: { ...validPr, crossRepository: 'yes' },
+      }),
+    )
+    expect(
+      posix['autofix.toggle']({
+        projectPath: '/p',
+        pr: { ...validPr, checks: { ...validPr.checks, unknown: true } },
+        enabled: true,
+      }).pr.checks.unknown,
+    ).toBe(true)
+    expect(
+      posix['autofix.toggle']({
+        projectPath: '/p',
+        pr: { ...validPr, checks: { ...validPr.checks, unknown: false } },
+        enabled: true,
+      }).pr.checks.unknown,
+    ).toBeUndefined()
+    rejects(() =>
+      posix['autofix.toggle']({
+        projectPath: '/p',
+        pr: { ...validPr, checks: { ...validPr.checks, unknown: 'yes' } },
       }),
     )
     rejects(() =>
@@ -5945,5 +6103,69 @@ describe('static model provider requests', () => {
     rejects(() => revoke({ all: true, leaseId: 'lease-1' }))
     rejects(() => revoke(undefined))
     rejects(() => revoke(null))
+  })
+
+  it('validates git.discardChanges for legacy paths and typed change entries (#7530)', () => {
+    const discard = posix['git.discardChanges']
+    expect(discard({ projectPath: '/repo', paths: ['a'] })).toEqual({
+      projectPath: '/repo',
+      paths: ['a'],
+    })
+    expect(
+      discard({
+        projectPath: '/repo',
+        entries: [{ path: 'a', status: 'deleted' }],
+      }),
+    ).toEqual({
+      projectPath: '/repo',
+      entries: [{ path: 'a', status: 'deleted' }],
+    })
+    expect(
+      discard({
+        projectPath: '/repo',
+        entries: [
+          { path: 'a', status: 'deleted' },
+          { path: 'a', status: 'untracked' },
+        ],
+      }),
+    ).toEqual({
+      projectPath: '/repo',
+      entries: [
+        { path: 'a', status: 'deleted' },
+        { path: 'a', status: 'untracked' },
+      ],
+    })
+    expect(
+      discard({
+        projectPath: '/repo',
+        paths: ['a'],
+        entries: [{ path: 'a', status: 'deleted' }],
+      }),
+    ).toEqual({
+      projectPath: '/repo',
+      paths: ['a'],
+      entries: [{ path: 'a', status: 'deleted' }],
+    })
+
+    rejects(() => discard({ projectPath: '/repo' }))
+    rejects(() => discard({ projectPath: '/repo', entries: [] }))
+    rejects(() => discard({ projectPath: '/repo', entries: [{ path: 'a', status: 'bogus' }] }))
+    rejects(() => discard({ projectPath: '/repo', entries: [{ path: '../a', status: 'deleted' }] }))
+    rejects(() =>
+      discard({
+        projectPath: '/repo',
+        entries: [
+          { path: 'a', status: 'deleted' },
+          { path: 'a', status: 'deleted' },
+        ],
+      }),
+    )
+    rejects(() =>
+      discard({
+        projectPath: '/repo',
+        paths: ['b'],
+        entries: [{ path: 'a', status: 'deleted' }],
+      }),
+    )
   })
 })

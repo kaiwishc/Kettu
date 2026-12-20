@@ -13,6 +13,7 @@ import {
   retryableTurn,
   stripLegacyBotContext,
   type AgentId,
+  type QueuedPrompt,
   type SessionProviderView,
   type UserContent,
 } from '@shared/thread'
@@ -35,6 +36,7 @@ import {
 import {
   draftArtifactAttachments,
   formatAttachedArtifactsPrompt,
+  hydrateDraftArtifactAttachments,
   restoreDraftArtifactAttachments,
   setDraftArtifactAttachments,
   splitAttachedArtifactsPrompt,
@@ -43,6 +45,7 @@ import {
 import {
   draftBrowserAnnotations,
   formatBrowserAnnotationsPrompt,
+  hydrateDraftBrowserAnnotations,
   restoreDraftBrowserAnnotations,
   setDraftBrowserAnnotations,
   splitBrowserAnnotationsPrompt,
@@ -156,12 +159,14 @@ import {
 import { newSessionPaneDraft } from '@renderer/features/split/new-session-project'
 import {
   addPendingSession,
+  clonePendingWorktree,
   failPendingSession,
   paneOfPending,
   pendingForPane,
   removePendingSession,
   usePendingSession,
   type PendingSession,
+  type PendingSessionWorktree,
   type SubmittedNewSessionDraft,
 } from '@renderer/stores/pending-sessions'
 import { focusSession, forgetSession } from '@renderer/stores/threads'
@@ -194,7 +199,12 @@ import {
   writeSlug,
 } from '@renderer/stores/worktree-choice'
 
-export { usePendingSession, type PendingSession, type SubmittedNewSessionDraft }
+export {
+  usePendingSession,
+  type PendingSession,
+  type PendingSessionWorktree,
+  type SubmittedNewSessionDraft,
+}
 
 /** Asks for a folder and adds it as a project; null when cancelled. */
 export async function addProjectFromDialog(): Promise<string | null> {
@@ -308,6 +318,33 @@ function newSessionStart(
 const promptText = (content: readonly UserContent[]): string =>
   content.flatMap((c) => (c.type === 'text' ? [c.text] : [])).join('\n\n')
 
+/**
+ * Strips legacy bot context and trailing serialized artifact / browser annotation reference blocks
+ * back into plain user text plus structured chip metadata for composer restoration.
+ */
+function splitRestorablePrompt(
+  raw: string,
+  hostId: string | null = null,
+): {
+  text: string
+  artifacts: AttachedArtifact[]
+  browserAnnotations: BrowserElementAnnotation[]
+} {
+  const cleaned = stripLegacyBotContext(raw)
+  const parsedArtifacts = splitAttachedArtifactsPrompt(cleaned)
+  const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : cleaned
+  const parsedBrowser = splitBrowserAnnotationsPrompt(afterArtifacts)
+  const text = parsedBrowser ? parsedBrowser.text : afterArtifacts
+  const artifacts = (parsedArtifacts?.artifacts ?? []).map((artifact) =>
+    hostId && !artifact.hostId ? { ...artifact, hostId } : artifact,
+  )
+  return {
+    text,
+    artifacts,
+    browserAnnotations: parsedBrowser?.annotations ?? [],
+  }
+}
+
 /** Resolves the draft key for the currently shown or remembered New session target. */
 export function resolveCurrentNewSessionDraft(
   state: {
@@ -389,7 +426,7 @@ export async function createSession(
   options: OptionValues | null = null,
   preparedId: string | null = null,
   paneId: string = newSessionAt() ?? '',
-  worktree: { base: string; branch?: string; repositories?: string[] } | null = null,
+  worktree: PendingSessionWorktree | null = null,
   role: string | null = null,
   targetHostId: string | null = null,
   submittedDraft: SubmittedNewSessionDraft | null = null,
@@ -397,6 +434,7 @@ export async function createSession(
 ): Promise<void> {
   const hostId =
     projectPath !== null ? hostOfPath(projectPath) : parentId ? sessionHost(parentId) : targetHostId
+  const requestedWorktree = clonePendingWorktree(worktree)
   const draftKey =
     submittedDraft?.draft ??
     newSessionDraftId({
@@ -416,6 +454,7 @@ export async function createSession(
     prompt,
     options,
     ...(provider !== undefined ? { provider } : {}),
+    worktree: requestedWorktree,
     ...(role ? { role } : {}),
     ...(submittedDraft ? { submittedDraft } : {}),
     startedAt,
@@ -424,7 +463,7 @@ export async function createSession(
   // 记录本次发起时的临时选项与 worktree slug 快照，防止并发新建下一个会话后被误清。
   const submittedPicks = picksOf(useAgentOptionsStore.getState(), hostId, agentId)
   const picksSnapshot = submittedPicks ? { ...submittedPicks } : null
-  const submittedSlug = worktree ? useWorktreeChoice.getState().slug : null
+  const submittedSlug = requestedWorktree ? useWorktreeChoice.getState().slug : null
   // Clear a one-off composer workspace override on submit so the next new session returns to its
   // default policy; restore it below if session creation fails.
   const submittedManualWhere =
@@ -434,7 +473,7 @@ export async function createSession(
   }
   // 若本次显式指定了服务商或切回官方，跳过默认预热句柄，由后端按实际参数新建。
   const effectivePreparedId = provider !== undefined ? null : preparedId
-  if (!worktree && !role && effectivePreparedId) {
+  if (!requestedWorktree && !role && effectivePreparedId) {
     claimPreparedForCreate(hostId, agentId, effectivePreparedId)
   }
   useViewStore.setState((s) => ({
@@ -482,7 +521,7 @@ export async function createSession(
       ...(provider !== undefined ? { provider } : {}),
       ...(prompt !== null ? { prompt, ...(language ? { language } : {}) } : {}),
       ...(effectivePreparedId ? { preparedId: effectivePreparedId } : {}),
-      ...(worktree ? { worktree } : {}),
+      ...(requestedWorktree ? { worktree: requestedWorktree } : {}),
       ...(role ? { role } : {}),
     }
     const summary = await (projectPath === null && !parentId && hostId !== null
@@ -491,7 +530,11 @@ export async function createSession(
     // 仅清理仍属于本次启动请求的预热会话与临时草稿选项，避免误伤并发新建会话的配置。
     sessionStarted(hostId, agentId, summary.id, effectivePreparedId)
     if (role && useRoleChoice.getState().ref === role) roleStarted()
-    if (worktree && submittedSlug !== null && useWorktreeChoice.getState().slug === submittedSlug) {
+    if (
+      requestedWorktree &&
+      submittedSlug !== null &&
+      useWorktreeChoice.getState().slug === submittedSlug
+    ) {
       writeSlug(null)
     }
     if (picksSnapshot) {
@@ -574,16 +617,13 @@ export async function createSession(
       restoreDraftDelegateTarget(draftKey, heldDelegateTarget)
       flushDraft(draftKey)
     } else if (prompt !== null && draftIsEmpty(draftKey)) {
-      const raw = expectedDraftText
-      const parsedArtifacts = splitAttachedArtifactsPrompt(raw)
-      const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : raw
-      const parsedBrowser = splitBrowserAnnotationsPrompt(afterArtifacts)
-      writeDraft(draftKey, parsedBrowser ? parsedBrowser.text : afterArtifacts)
-      if (parsedArtifacts && parsedArtifacts.artifacts.length > 0) {
-        restoreDraftArtifactAttachments(draftKey, parsedArtifacts.artifacts)
+      const parsed = splitRestorablePrompt(expectedDraftText, hostId)
+      writeDraft(draftKey, parsed.text)
+      if (parsed.artifacts.length > 0) {
+        restoreDraftArtifactAttachments(draftKey, parsed.artifacts)
       }
-      if (parsedBrowser && parsedBrowser.annotations.length > 0) {
-        restoreDraftBrowserAnnotations(draftKey, parsedBrowser.annotations)
+      if (parsed.browserAnnotations.length > 0) {
+        restoreDraftBrowserAnnotations(draftKey, parsed.browserAnnotations)
       }
       restoreAttachments(draftKey, prompt, hostId)
       flushDraft(draftKey)
@@ -634,18 +674,15 @@ export async function editFromMessage(sessionId: string, entryId: string): Promi
     ...attachmentContent(held),
   ]
   const { content } = await host('sessions.rewind', { sessionId, entryId, draft })
-  const rawMessage = stripLegacyBotContext(promptText(content))
-  const parsedArtifacts = splitAttachedArtifactsPrompt(rawMessage)
-  const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : rawMessage
-  const parsedBrowser = splitBrowserAnnotationsPrompt(afterArtifacts)
-  const message = parsedBrowser ? parsedBrowser.text : afterArtifacts
+  const parsed = splitRestorablePrompt(promptText(content), hostId)
+  const message = parsed.text
   const written = readDraft(sessionId)
   writeDraft(sessionId, !message ? written : written.trim() ? `${message}\n\n${written}` : message)
-  if (parsedArtifacts && parsedArtifacts.artifacts.length > 0) {
-    restoreDraftArtifactAttachments(sessionId, parsedArtifacts.artifacts)
+  if (parsed.artifacts.length > 0) {
+    restoreDraftArtifactAttachments(sessionId, parsed.artifacts)
   }
-  if (parsedBrowser && parsedBrowser.annotations.length > 0) {
-    restoreDraftBrowserAnnotations(sessionId, parsedBrowser.annotations)
+  if (parsed.browserAnnotations.length > 0) {
+    restoreDraftBrowserAnnotations(sessionId, parsed.browserAnnotations)
   }
   const items = draftAttachments(sessionId)
   restoreAttachments(sessionId, content, hostId)
@@ -656,17 +693,53 @@ export async function editFromMessage(sessionId: string, entryId: string): Promi
   emitAppEvent({ kind: 'draft-written', draft: sessionId, focus: true })
 }
 
+/**
+ * Unqueues a pending message and restores its text, attachments, attached artifact chips, and
+ * browser element annotation chips into the session composer. Returns how many attachments did not
+ * fit under the composer limit.
+ */
+export async function editQueuedMessage(
+  sessionId: string,
+  item: Pick<QueuedPrompt, 'id' | 'content'>,
+  hostId: string | null = resolveSessionHost(sessionId),
+): Promise<number> {
+  await host('sessions.unqueue', { sessionId, itemId: item.id })
+  const overflow = restoreAttachments(sessionId, item.content, hostId)
+  const parsed = splitRestorablePrompt(promptText(item.content), hostId)
+  if (parsed.artifacts.length > 0) {
+    hydrateDraftArtifactAttachments(sessionId)
+    restoreDraftArtifactAttachments(sessionId, parsed.artifacts)
+  }
+  if (parsed.browserAnnotations.length > 0) {
+    hydrateDraftBrowserAnnotations(sessionId)
+    restoreDraftBrowserAnnotations(sessionId, parsed.browserAnnotations)
+  }
+  const body = parsed.text.trim() ? parsed.text.trimEnd() : ''
+  const links = item.content.flatMap((c) =>
+    c.type === 'ref' && c.ref.kind === 'link' && c.ref.uri.trim() ? [c.ref.uri.trim()] : [],
+  )
+  const text = [body, ...links].filter(Boolean).join(' ')
+  if (text) {
+    const written = readDraft(sessionId).replace(/\s+$/, '')
+    writeDraft(sessionId, written ? `${written}\n\n${text}` : text)
+  }
+  flushDraft(sessionId)
+  emitAppEvent(
+    text
+      ? { kind: 'draft-written', draft: sessionId, focus: true }
+      : { kind: 'focus-composer', sessionId },
+  )
+  return overflow
+}
+
 /** Put back: the turns an edit set aside return, and the composer holds what it did before it. */
 export async function putBackRewound(sessionId: string): Promise<void> {
   const hostId = resolveSessionHost(sessionId)
   const { draft } = await host('sessions.putBack', { sessionId })
-  const raw = stripLegacyBotContext(promptText(draft))
-  const parsedArtifacts = splitAttachedArtifactsPrompt(raw)
-  const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : raw
-  const parsedBrowser = splitBrowserAnnotationsPrompt(afterArtifacts)
-  writeDraft(sessionId, parsedBrowser ? parsedBrowser.text : afterArtifacts)
-  setDraftArtifactAttachments(sessionId, parsedArtifacts ? parsedArtifacts.artifacts : [])
-  setDraftBrowserAnnotations(sessionId, parsedBrowser ? parsedBrowser.annotations : [])
+  const parsed = splitRestorablePrompt(promptText(draft), hostId)
+  writeDraft(sessionId, parsed.text)
+  setDraftArtifactAttachments(sessionId, parsed.artifacts)
+  setDraftBrowserAnnotations(sessionId, parsed.browserAnnotations)
   setDraftQuotes(sessionId, [])
   resetAttachments(sessionId, draft, hostId)
   flushDraft(sessionId)
@@ -784,22 +857,19 @@ export async function takeReturnedMessages(
   }
   for (const { sessionId: messageSessionId, content } of messages) {
     const draft = messageSessionId ?? currentNewSessionDraft()
-    const raw = stripLegacyBotContext(promptText(content))
-    const parsedArtifacts = splitAttachedArtifactsPrompt(raw)
-    const afterArtifacts = parsedArtifacts ? parsedArtifacts.text : raw
-    const parsedBrowser = splitBrowserAnnotationsPrompt(afterArtifacts)
-    const text = parsedBrowser ? parsedBrowser.text : afterArtifacts
+    const messageHostId =
+      requestHostId ?? (messageSessionId ? resolveSessionHost(messageSessionId) : null)
+    const parsed = splitRestorablePrompt(promptText(content), messageHostId)
+    const text = parsed.text
     const written = readDraft(draft)
     const next = draftIsEmpty(draft) || !written ? text : text ? `${written}\n\n${text}` : written
     writeDraft(draft, next)
-    if (parsedArtifacts && parsedArtifacts.artifacts.length > 0) {
-      restoreDraftArtifactAttachments(draft, parsedArtifacts.artifacts)
+    if (parsed.artifacts.length > 0) {
+      restoreDraftArtifactAttachments(draft, parsed.artifacts)
     }
-    if (parsedBrowser && parsedBrowser.annotations.length > 0) {
-      restoreDraftBrowserAnnotations(draft, parsedBrowser.annotations)
+    if (parsed.browserAnnotations.length > 0) {
+      restoreDraftBrowserAnnotations(draft, parsed.browserAnnotations)
     }
-    const messageHostId =
-      requestHostId ?? (messageSessionId ? resolveSessionHost(messageSessionId) : null)
     restoreAttachments(draft, content, messageHostId)
     flushDraft(draft)
     emitAppEvent({ kind: 'draft-written', draft })
@@ -816,7 +886,7 @@ export function startNewSession(
   prompt: UserContent[],
   options: OptionValues | null,
   preparedId: string | null = null,
-  worktree: { base: string; branch?: string; repositories?: string[] } | null = null,
+  worktree: PendingSessionWorktree | null = null,
   role: string | null = null,
   hostId: string | null = null,
   paneId?: string | null,
@@ -912,7 +982,7 @@ export function retryPendingSession(id?: string): void {
       pending.options,
       null,
       pending.paneId ?? undefined,
-      null,
+      pending.worktree ?? null,
       pending.role ?? null,
       pending.hostId ?? null,
       pending.submittedDraft ?? null,

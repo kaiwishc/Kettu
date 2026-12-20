@@ -272,7 +272,25 @@
     "limitAutoSwitched": {
       "title": "Switched to {{to}} automatically",
       "description": "{{from}} reached its {{limit}} limit; automatically handed off to {{to}} on the same model ({{model}}).",
-      "descriptionNoLimit": "{{from}} reached a plan limit; automatically handed off to {{to}} on the same model ({{model}})."
+      "descriptionNoLimit": "{{from}} reached a plan limit; automatically handed off to {{to}} on the same model ({{model}}).",
+      "descriptionPreSendLimit": "{{from}} has exhausted its {{limit}} limit; automatically switched to {{to}} on the same model ({{model}}) before sending.",
+      "descriptionPreSendNoLimit": "{{from}} has reached a plan limit; automatically switched to {{to}} on the same model ({{model}}) before sending.",
+      "descriptionDisabled": "{{from}} is disabled; automatically switched to {{to}} on the same model ({{model}}).",
+      "descriptionRevoked": "{{from}}'s credentials expired or were revoked; automatically switched to {{to}} on the same model ({{model}})."
+    },
+    "accountAutoSwitchFailed": {
+      "title": "Could not switch to backup account {{to}}",
+      "description": "Automatic switch from {{from}} to {{to}} failed: {{detail}}"
+    },
+    "contentRestricted": {
+      "title": "Request blocked by content restriction",
+      "description": "This request matched an upstream content, safety, or copyright restriction and stayed on {{agent}} without switching accounts. Adjust your message before retrying.\n{{detail}}",
+      "descriptionNoDetail": "This request matched an upstream content, safety, or copyright restriction and stayed on {{agent}} without switching accounts. Adjust your message before retrying."
+    },
+    "concurrencyLimit": {
+      "title": "Too many concurrent requests",
+      "description": "{{agent}} hit a concurrent request or burst rate limit and stayed on this account without switching. Wait for other active requests to finish, then retry.\n{{detail}}",
+      "descriptionNoDetail": "{{agent}} hit a concurrent request or burst rate limit and stayed on this account without switching. Wait for other active requests to finish, then retry."
     },
     "pendingModelSwitchFailed": {
       "title": "Could not switch to the queued model",
@@ -693,7 +711,6 @@
       "muse": "Install Muse Code from dev.meta.ai, or choose its binary in Settings › Harnesses.",
       "codewhale": "Install CodeWhale with the installer at codewhale.net, or choose its binary in Settings › Harnesses.",
       "deepseek": "Install Node.js 24.9 or later from nodejs.org, which brings npm, then reload the environment in Settings.",
-      "harn": "Install Harn, or choose its binary in Settings › Harnesses.",
       "kimchi": "Install Kimchi, or choose its binary in Settings › Harnesses.",
       "archive": "Install it in Settings › Harnesses.",
       "fakeAgent": "The fake agent runs tools/fake-agent/main.ts from the repository.",
@@ -739,6 +756,8 @@
     "operationInProgress": "Finish the merge or rebase in progress first",
     "conflicts": "Resolve the conflicts first",
     "notAChange": "{{path}} has no uncommitted changes",
+    "ambiguousChange": "{{path}} matches multiple change entries; specify which entry to act on or refresh and try again",
+    "changeStatusChanged": "{{path}} changed state since it was selected; refresh and try again",
     "nestedRepository": "{{path}} is a repository of its own; handle it from the terminal",
     "alreadyPublished": "The branch already tracks {{upstream}}",
     "remoteNotFound": "This repository has no remote named {{remote}}",
@@ -1405,6 +1424,9 @@
     },
     "noModel": "DeepSeek Harness has no model to run on",
     "didNotStart": "DeepSeek Harness did not start",
+    "emptyReply": "DeepSeek Harness ended the turn without a response.",
+    "emptyReplyAfterReasoning": "DeepSeek Harness finished reasoning without returning a response.",
+    "emptyReplyWithDetail": "DeepSeek Harness ended the turn without a response: {{detail}}",
     "queryUnsupported": "This DeepSeek Harness runtime does not support {{command}} (session/query is unavailable). Update DeepSeek Harness to 0.2.2 or newer.",
     "credentialsInvalid": "{{file}} is not valid YAML; fix it or remove the key there",
     "credentialsNotMap": "{{file}} does not hold a credential map"
@@ -1791,6 +1813,7 @@
     "notPerson": "This step waits for no answer",
     "notCollab": "This step is not waiting for collaborative completion",
     "inputRequired": "Enter input or attach a file before continuing",
+    "attachmentsNotAllowed": "This step does not accept attachments",
     "outcomeRequired": "Choose one of this step’s branches before continuing",
     "retriggerEmpty": "Enter instructions or material to retrigger this step",
     "noOutcome": "{{step}} has no outcome “{{outcome}}”",
@@ -2049,6 +2072,7 @@
   "commands": {
     "missingArguments": "/{{command}} wasn’t sent. It needs a value for {{names}}, typed after it.",
     "notSent": "/{{command}} wasn’t sent. It needs {{items}}.",
+    "ambiguous": "/{{command}} wasn’t sent. More than one plugin provides it; use {{options}}.",
     "missing": {
       "skill": "the skill {{name}}, which isn’t installed",
       "mcp": "the MCP server {{name}}, which isn’t installed"

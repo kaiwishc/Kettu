@@ -272,7 +272,25 @@
     "limitAutoSwitched": {
       "title": "已自动切换至 {{to}} 继续",
       "description": "{{from}} 触发{{limit}}限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。",
-      "descriptionNoLimit": "{{from}} 触发套餐限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。"
+      "descriptionNoLimit": "{{from}} 触发套餐限额，已自动切换至同模型可用账号 {{to}}（{{model}}）接力。",
+      "descriptionPreSendLimit": "{{from}} 的{{limit}}限额已耗尽，发送前已自动切换至同模型可用账号 {{to}}（{{model}}）。",
+      "descriptionPreSendNoLimit": "{{from}} 的套餐限额已耗尽，发送前已自动切换至同模型可用账号 {{to}}（{{model}}）。",
+      "descriptionDisabled": "{{from}} 已停用，已自动切换至同模型可用账号 {{to}}（{{model}}）。",
+      "descriptionRevoked": "{{from}} 的登录凭据已失效或被撤销，已自动切换至同模型可用账号 {{to}}（{{model}}）。"
+    },
+    "accountAutoSwitchFailed": {
+      "title": "未能自动切换至备用账号 {{to}}",
+      "description": "从 {{from}} 切换至 {{to}} 失败：{{detail}}"
+    },
+    "contentRestricted": {
+      "title": "请求触发内容限制",
+      "description": "当前请求命中上游内容、安全或版权限制规则，已保留在原账号 {{agent}}，未自动切换账号。请调整消息内容后重试。\n{{detail}}",
+      "descriptionNoDetail": "当前请求命中上游内容、安全或版权限制规则，已保留在原账号 {{agent}}，未自动切换账号。请调整消息内容后重试。"
+    },
+    "concurrencyLimit": {
+      "title": "并发请求超限",
+      "description": "{{agent}} 触发并发或瞬时频率限制，已保留在原账号，未自动切换账号。请等待其他进行中的请求完成后重试。\n{{detail}}",
+      "descriptionNoDetail": "{{agent}} 触发并发或瞬时频率限制，已保留在原账号，未自动切换账号。请等待其他进行中的请求完成后重试。"
     },
     "pendingModelSwitchFailed": {
       "title": "未能切换到预约的模型",
@@ -685,7 +703,6 @@
       "muse": "请从 dev.meta.ai 安装 Muse Code，或在「设置 › Harness」中选择它的程序。",
       "codewhale": "请用 codewhale.net 上的安装程序安装 CodeWhale，或在「设置 › Harness」中选择它的程序。",
       "deepseek": "请从 nodejs.org 安装 Node.js 24.9 或更高版本（自带 npm），然后在设置中点击「重新加载环境」。",
-      "harn": "请安装 Harn，或在「设置 › Harness」中选择它的程序。",
       "kimchi": "请安装 Kimchi，或在「设置 › Harness」中选择它的程序。",
       "archive": "请在「设置 › Harness」中安装。",
       "fakeAgent": "Fake agent 运行仓库中的 tools/fake-agent/main.ts。",
@@ -731,6 +748,8 @@
     "operationInProgress": "请先完成正在进行的合并或变基",
     "conflicts": "请先解决冲突",
     "notAChange": "{{path}} 没有未提交的更改",
+    "ambiguousChange": "{{path}} 匹配到多条变更记录，请指定要操作的条目或刷新后重试",
+    "changeStatusChanged": "{{path}} 的变更状态已发生变化，请刷新后重试",
     "nestedRepository": "{{path}} 是一个独立的仓库，请在终端中处理",
     "alreadyPublished": "此分支已在跟踪 {{upstream}}",
     "remoteNotFound": "此仓库没有名为 {{remote}} 的远程仓库",
@@ -1395,6 +1414,9 @@
     },
     "noModel": "DeepSeek Harness 没有可用的模型",
     "didNotStart": "DeepSeek Harness 没有启动",
+    "emptyReply": "DeepSeek Harness 结束了这一轮，但没有返回内容。",
+    "emptyReplyAfterReasoning": "DeepSeek Harness 完成思考后没有返回回复内容。",
+    "emptyReplyWithDetail": "DeepSeek Harness 结束了这一轮，但没有返回内容：{{detail}}",
     "queryUnsupported": "当前 DeepSeek Harness 运行时不支持 {{command}}（缺少 session/query 接口），请将 DeepSeek Harness 更新到 0.2.2 或更高版本。",
     "credentialsInvalid": "{{file}} 不是有效的 YAML，请先修好它，或自己删除那里的 key",
     "credentialsNotMap": "{{file}} 里没有凭据映射"
@@ -1778,6 +1800,7 @@
     "notPerson": "这一步没有在等你回答",
     "notCollab": "这一步当前不支持手动完成推进",
     "inputRequired": "请先输入内容或添加附件再继续",
+    "attachmentsNotAllowed": "这一步不支持添加附件",
     "outcomeRequired": "请先选择一个分支再继续",
     "retriggerEmpty": "请输入补充说明或新指令后再重新触发此节点",
     "noOutcome": "{{step}} 没有“{{outcome}}”这个结果",
@@ -2036,6 +2059,7 @@
   "commands": {
     "missingArguments": "/{{command}} 没有发出：命令后面还要写 {{names}} 的值。",
     "notSent": "/{{command}} 没有发出：它需要 {{items}}。",
+    "ambiguous": "/{{command}} 没有发出：有多个插件都提供了这个命令，请改用 {{options}}。",
     "missing": {
       "skill": "技能 {{name}}（没有安装）",
       "mcp": "MCP 服务器 {{name}}（没有安装）"

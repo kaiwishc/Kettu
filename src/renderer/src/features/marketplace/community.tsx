@@ -47,22 +47,19 @@ import { ComputerRail } from './computer-rail'
 import { pluginListingKey, workflowListingKey } from './computer-things'
 import { Dropdown, Icon } from '@renderer/components/affect/app-shell'
 import { Button } from '@renderer/components/affect/button'
+import { BrandIcon } from '@renderer/components/brand'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@renderer/components/ui/tooltip'
 import { backTo } from '@renderer/app/history'
 import { mediumAgo } from '@renderer/lib/format'
 import { errorMessage } from '@renderer/lib/host'
 import { isWeb } from '@renderer/lib/platform'
-import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
+import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import { cancelSignIn, signIn, useAccountStore } from '@renderer/stores/account'
 import { scopeOfHost, useHostScope } from '@renderer/stores/host-scope'
 import { busyKey, communityScopeKey } from '@renderer/stores/marketplace'
 import { useThemesStore } from '@renderer/stores/themes'
-import {
-  openMarketplace,
-  openSettings,
-  openSettingsRow,
-  type MarketplaceTab,
-} from '@renderer/stores/view'
+import { openMarketplace, openSettings, type MarketplaceTab } from '@renderer/stores/view'
+import { LocalCatalogOffCard } from './catalog-off-card'
 import { RunSettings } from './run-settings'
 import { installServer, installSkill, updateCommunityServer, updateCommunitySkill } from './actions'
 import { ConnectionControls } from './connect'
@@ -155,27 +152,11 @@ function useCommunityListing(id: string, fresh = false) {
 export function CommunitySignedOut() {
   const { t } = useTranslation(['marketplace', 'settings'])
   const { hostId } = useHostScope()
-  const cloudOff = useCloudOffHere()
+  const catalogOff = useMarketplaceCatalogOffHere()
   const status = useAccountStore((s) => s.status)
   const here = hostId === null && !isWeb
-  if (cloudOff) {
-    return (
-      <QuietNote
-        action={
-          here ? (
-            <Button
-              size="md"
-              variant="ghost"
-              onClick={() => openSettingsRow('general', null, 'cloud')}
-            >
-              {t('community.openSettings')}
-            </Button>
-          ) : undefined
-        }
-      >
-        {t('community.servicesOff')}
-      </QuietNote>
-    )
+  if (catalogOff) {
+    return <LocalCatalogOffCard />
   }
   if (here && status?.state === 'signing-in') {
     return (
@@ -1266,9 +1247,15 @@ function ListedOther({
           <PublisherBox
             name={publisherName}
             verified={listing.official}
+            avatar={
+              listing.official &&
+              (listing.handle === 'kettu-labs' || listing.handle === 'kettu') ? (
+                <BrandIcon icon="kettu" size={32} />
+              ) : undefined
+            }
             subtitle={
               listing.official
-                ? `@${listing.handle} · ${t('itemPage.officialPublisher')}`
+                ? `@${listing.handle} · ${t('itemPage.verifiedPublisher')}`
                 : `@${listing.handle}`
             }
             onOpenPublisher={

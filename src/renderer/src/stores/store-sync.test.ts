@@ -4125,8 +4125,8 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const secondFetch = deferred<{ items: ReturnType<typeof makeEntry>[]; hasMore: boolean }>()
       let queryCalls = 0
 
-      hostMock.mockImplementation((method: string) => {
-        if (method === 'memory.query') {
+      hostAtMock.mockImplementation((hostId: string | null, method: string) => {
+        if (method === 'memory.query' && hostId === null) {
           queryCalls++
           if (queryCalls === 1) return firstFetch.promise
           if (queryCalls === 2) return secondFetch.promise
@@ -4176,6 +4176,43 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       const custom = await botMem.refreshBotMemory('bot-1', customFetch)
       expect(customFetch).toHaveBeenCalledTimes(1)
       expect(custom.map((item) => item.id)).toEqual(['m-custom'])
+    })
+
+    it('never downgrades a host-scoped remote Bot memory query to local null (#6843)', async () => {
+      const botMem = await import('@renderer/features/bots/bot-memory-store')
+      const scopedBotId = 'kettu-host:host-remote-1:bot-alpha'
+      const routedHosts: Array<string | null> = []
+
+      hostAtMock.mockImplementation((hostId: string | null, method: string) => {
+        if (method === 'memory.query') {
+          routedHosts.push(hostId)
+          return Promise.resolve({
+            items: [
+              {
+                id: `m-${routedHosts.length}`,
+                title: 'Remote memory',
+                description: 'Scoped',
+                body: 'Body',
+                createdAt: 1,
+                updatedAt: 1,
+                source: { agentId: null, sessionId: null },
+              },
+            ],
+            hasMore: true,
+          })
+        }
+        return Promise.resolve(undefined)
+      })
+
+      // Even if a caller passes home: null, the embedded remote host must win.
+      await botMem.refreshBotMemory(scopedBotId, { home: null, force: true })
+      await botMem.loadMoreBotMemory(scopedBotId, null)
+
+      expect(routedHosts).toEqual(['host-remote-1', 'host-remote-1'])
+      expect(botMem.useBotMemoryStore.getState().fetchedVersion[scopedBotId]).toEqual({
+        hostKey: 'host-remote-1',
+        version: 0,
+      })
     })
   })
 
@@ -8629,6 +8666,73 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
         status: 'queued',
       })
     })
+
+    it('switches chatShown away from a chat archived via incoming bot.changed update (#7860)', async () => {
+      const botsMod = await import('./bots')
+      const store = botsMod.useBotsStore.getState()
+      const botId = 'bot-chat-shown-sync'
+      store.receiveBot(
+        makeBot({
+          id: botId,
+          mainSessionId: 'sess-main',
+          defaultChatId: 'main',
+          chats: [
+            {
+              id: 'main',
+              kind: 'main',
+              sessionId: 'sess-main',
+              title: 'Main',
+              archived: false,
+              createdAt: 1,
+              updatedAt: 2,
+            },
+            {
+              id: 'chat-2',
+              kind: 'user',
+              sessionId: 'sess-2',
+              title: 'Side',
+              archived: false,
+              createdAt: 3,
+              updatedAt: 4,
+            },
+          ],
+        }),
+        null,
+      )
+      botsMod.useBotsStore.getState().showChat(botId, 'chat-2')
+      expect(botsMod.useBotsStore.getState().chatShown[botId]).toBe('chat-2')
+
+      // Simulate bot.changed pushed after agent calls archive_session inside chat-2.
+      botsMod.useBotsStore.getState().receiveBot(
+        makeBot({
+          id: botId,
+          mainSessionId: 'sess-main',
+          defaultChatId: 'main',
+          chats: [
+            {
+              id: 'main',
+              kind: 'main',
+              sessionId: 'sess-main',
+              title: 'Main',
+              archived: false,
+              createdAt: 1,
+              updatedAt: 2,
+            },
+            {
+              id: 'chat-2',
+              kind: 'user',
+              sessionId: 'sess-2',
+              title: 'Side',
+              archived: true,
+              createdAt: 3,
+              updatedAt: 5,
+            },
+          ],
+        }),
+        null,
+      )
+      expect(botsMod.useBotsStore.getState().chatShown[botId]).toBe('main')
+    })
   })
 
   describe('composer restoreAttachments / resetAttachments remote host routing (#7613)', () => {
@@ -9956,6 +10060,741 @@ describe('renderer store async synchronization races', { timeout: 20_000 }, () =
       await loadKettuCommands(null)
       expect(useKettuCommandsStore.getState().byHost['']).toEqual(localCommands)
       expect(useKettuCommandsStore.getState().byHost[REMOTE_HOST]).toEqual(remoteCommands)
+    })
+  })
+
+  describe('QueueStack editQueuedMessage artifact and browser annotation restore (#7717)', () => {
+    const ART_DOC = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D3'
+    const ART_SHEET = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D4'
+    const ART_WEB = 'art_01J9Z3K4V5W6X7Y8Z9A0B1C2D5'
+
+    const makeAnnotation = (
+      id: string,
+      selector: string,
+      text: string,
+    ): import('@shared/browser').BrowserElementAnnotation => ({
+      id,
+      url: 'http://localhost:3000/dashboard',
+      pageTitle: 'Dashboard',
+      selector,
+      tag: 'button',
+      domId: 'save-btn',
+      role: 'button',
+      accessibleName: text,
+      text,
+      attributes: { type: 'button', title: 'Save draft' },
+      rect: { x: 10, y: 20, width: 120, height: 36 },
+      viewport: { width: 1280, height: 800 },
+    })
+
+    const makeQueueAttachment = (id: string, name: string): Attachment => ({
+      id,
+      type: 'image',
+      name,
+      uri: null,
+      mimeType: 'image/png',
+      size: 256,
+      sent: null,
+      thumb: null,
+      blob: null,
+    })
+
+    it('restores artifact chips (including sheet), browser annotations, attachments, and clean user text without dumping internal prompt blocks', async () => {
+      const actionsMod = await import('@renderer/app/actions')
+      const eventsMod = await import('@renderer/app/events')
+      const draftsMod = await import('@renderer/features/session/composer/drafts')
+      const artifactsMod = await import('@renderer/features/session/composer/artifact-attachments')
+      const browserMod = await import('@renderer/features/session/composer/browser-annotations')
+      const attachmentsStore = await import('@renderer/stores/attachments')
+
+      const sessionId = 'sess-queue-edit-7717'
+      const docArtifact: import('@shared/prompt-stash').AttachedArtifact = {
+        id: ART_DOC,
+        title: 'Design Spec [v2]',
+        kind: 'document',
+      }
+      const sheetArtifact: import('@shared/prompt-stash').AttachedArtifact = {
+        id: ART_SHEET,
+        title: 'Q4 Budget',
+        kind: 'sheet',
+      }
+      const annotation = makeAnnotation('ba-1', 'button#save-btn', 'Save changes')
+      const fileAtt = makeQueueAttachment('att-q-1', 'shot.png')
+
+      const withBrowser = browserMod.formatBrowserAnnotationsPrompt('Check button spacing', [
+        annotation,
+      ])
+      const wireText = artifactsMod.formatAttachedArtifactsPrompt(withBrowser, [
+        docArtifact,
+        sheetArtifact,
+      ])
+
+      const events: import('@renderer/app/events').AppEvent[] = []
+      const stopEvents = eventsMod.onAppEvent((event) => events.push(event))
+      hostMock.mockImplementation((method: string) => {
+        if (method === 'sessions.unqueue') return Promise.resolve(undefined)
+        return Promise.resolve(undefined)
+      })
+
+      try {
+        const overflow = await actionsMod.editQueuedMessage(
+          sessionId,
+          {
+            id: 'q-1',
+            content: [
+              { type: 'text', text: wireText },
+              { type: 'ref', ref: { kind: 'attachment', attachment: fileAtt } },
+            ],
+          },
+          null,
+        )
+
+        expect(overflow).toBe(0)
+        expect(hostMock).toHaveBeenCalledWith('sessions.unqueue', { sessionId, itemId: 'q-1' })
+
+        const draftText = draftsMod.readDraft(sessionId)
+        expect(draftText).toBe('Check button spacing')
+        expect(draftText).not.toContain('Attached artifact')
+        expect(draftText).not.toContain('Referenced browser element')
+
+        expect(artifactsMod.draftArtifactAttachments(sessionId)).toEqual([
+          docArtifact,
+          sheetArtifact,
+        ])
+        expect(draftsMod.readDraftArtifacts(sessionId)).toEqual([docArtifact, sheetArtifact])
+
+        const restoredAnnotations = browserMod.draftBrowserAnnotations(sessionId)
+        expect(restoredAnnotations).toHaveLength(1)
+        expect(restoredAnnotations[0]).toMatchObject({
+          url: annotation.url,
+          pageTitle: annotation.pageTitle,
+          selector: annotation.selector,
+          tag: annotation.tag,
+          domId: annotation.domId,
+          role: annotation.role,
+          accessibleName: annotation.accessibleName,
+          text: annotation.text,
+          attributes: annotation.attributes,
+          rect: annotation.rect,
+          viewport: annotation.viewport,
+        })
+        expect(draftsMod.readDraftBrowserAnnotations(sessionId)).toHaveLength(1)
+
+        expect(attachmentsStore.draftAttachments(sessionId)).toEqual([
+          expect.objectContaining({
+            status: 'ready',
+            attachment: expect.objectContaining({ id: fileAtt.id }),
+          }),
+        ])
+        expect(events).toEqual([{ kind: 'draft-written', draft: sessionId, focus: true }])
+      } finally {
+        stopEvents()
+      }
+    })
+
+    it('restores chip-only queued messages without writing raw prompt text or overwriting existing draft text', async () => {
+      const actionsMod = await import('@renderer/app/actions')
+      const eventsMod = await import('@renderer/app/events')
+      const draftsMod = await import('@renderer/features/session/composer/drafts')
+      const artifactsMod = await import('@renderer/features/session/composer/artifact-attachments')
+      const browserMod = await import('@renderer/features/session/composer/browser-annotations')
+
+      const events: import('@renderer/app/events').AppEvent[] = []
+      const stopEvents = eventsMod.onAppEvent((event) => events.push(event))
+      hostMock.mockResolvedValue(undefined)
+
+      try {
+        // 1. Artifact-only queued item into an empty composer leaves text empty and focuses composer.
+        const emptySession = 'sess-queue-chip-only-empty'
+        const artifact: import('@shared/prompt-stash').AttachedArtifact = {
+          id: ART_DOC,
+          title: 'Architecture Doc',
+          kind: 'document',
+        }
+        const artifactOnlyText = artifactsMod.formatAttachedArtifactsPrompt('', [artifact])
+
+        await actionsMod.editQueuedMessage(
+          emptySession,
+          { id: 'q-art-only', content: [{ type: 'text', text: artifactOnlyText }] },
+          null,
+        )
+
+        expect(draftsMod.readDraft(emptySession)).toBe('')
+        expect(artifactsMod.draftArtifactAttachments(emptySession)).toEqual([artifact])
+        expect(events).toEqual([{ kind: 'focus-composer', sessionId: emptySession }])
+
+        // 2. Browser-annotation-only queued item preserves existing draft text and existing chips.
+        events.length = 0
+        const draftedSession = 'sess-queue-chip-only-drafted'
+        const existingAnn = makeAnnotation('ba-existing', 'header > nav', 'Navigation')
+        const queuedAnn = makeAnnotation('ba-queued', 'main > button.submit', 'Submit')
+        draftsMod.writeDraft(draftedSession, 'Keep my existing draft')
+        browserMod.setDraftBrowserAnnotations(draftedSession, [existingAnn])
+
+        const browserOnlyText = browserMod.formatBrowserAnnotationsPrompt('', [queuedAnn])
+        await actionsMod.editQueuedMessage(
+          draftedSession,
+          { id: 'q-browser-only', content: [{ type: 'text', text: browserOnlyText }] },
+          null,
+        )
+
+        expect(draftsMod.readDraft(draftedSession)).toBe('Keep my existing draft')
+        expect(
+          browserMod.draftBrowserAnnotations(draftedSession).map((item) => item.selector),
+        ).toEqual([queuedAnn.selector, existingAnn.selector])
+        expect(events).toEqual([{ kind: 'focus-composer', sessionId: draftedSession }])
+      } finally {
+        stopEvents()
+      }
+    })
+
+    it('merges into non-empty drafts, deduplicates chips, keeps link refs separate from trailing blocks, strips legacy bot context, and preserves remote hostId', async () => {
+      const actionsMod = await import('@renderer/app/actions')
+      const draftsMod = await import('@renderer/features/session/composer/drafts')
+      const artifactsMod = await import('@renderer/features/session/composer/artifact-attachments')
+      const browserMod = await import('@renderer/features/session/composer/browser-annotations')
+
+      const REMOTE_HOST = 'b'.repeat(32)
+      const sessionId = 'sess-queue-merge-remote'
+      sessionHosts.set(sessionId, REMOTE_HOST)
+
+      const existingArt: import('@shared/prompt-stash').AttachedArtifact = {
+        id: ART_DOC,
+        title: 'Existing Spec',
+        kind: 'document',
+        hostId: REMOTE_HOST,
+      }
+      const newArt: import('@shared/prompt-stash').AttachedArtifact = {
+        id: ART_WEB,
+        title: 'Live Preview',
+        kind: 'web',
+      }
+      const existingAnn = makeAnnotation('ba-a', 'button#primary', 'Primary')
+      const newAnn = makeAnnotation('ba-b', 'button#secondary', 'Secondary')
+
+      draftsMod.writeDraft(sessionId, 'Existing note')
+      artifactsMod.setDraftArtifactAttachments(sessionId, [existingArt])
+      browserMod.setDraftBrowserAnnotations(sessionId, [existingAnn])
+
+      const withBrowser = browserMod.formatBrowserAnnotationsPrompt('Queued follow-up', [
+        existingAnn,
+        newAnn,
+      ])
+      const withArtifacts = artifactsMod.formatAttachedArtifactsPrompt(withBrowser, [
+        existingArt,
+        newArt,
+      ])
+      const withLegacy = `<kettu-bot-context>internal</kettu-bot-context>\n\n${withArtifacts}`
+
+      hostMock.mockResolvedValue(undefined)
+
+      await actionsMod.editQueuedMessage(
+        sessionId,
+        {
+          id: 'q-remote-1',
+          content: [
+            { type: 'text', text: withLegacy },
+            {
+              type: 'ref',
+              ref: { kind: 'link', uri: 'https://example.com/pr/42', name: 'PR 42' },
+            },
+          ],
+        },
+        REMOTE_HOST,
+      )
+
+      expect(draftsMod.readDraft(sessionId)).toBe(
+        'Existing note\n\nQueued follow-up https://example.com/pr/42',
+      )
+      expect(artifactsMod.draftArtifactAttachments(sessionId)).toEqual([
+        { ...newArt, hostId: REMOTE_HOST },
+        existingArt,
+      ])
+      expect(browserMod.draftBrowserAnnotations(sessionId).map((item) => item.selector)).toEqual([
+        newAnn.selector,
+        existingAnn.selector,
+      ])
+    })
+
+    it('leaves composer text, chips, attachments, and events untouched when sessions.unqueue rejects', async () => {
+      const actionsMod = await import('@renderer/app/actions')
+      const eventsMod = await import('@renderer/app/events')
+      const draftsMod = await import('@renderer/features/session/composer/drafts')
+      const artifactsMod = await import('@renderer/features/session/composer/artifact-attachments')
+      const browserMod = await import('@renderer/features/session/composer/browser-annotations')
+      const attachmentsStore = await import('@renderer/stores/attachments')
+
+      const sessionId = 'sess-queue-unqueue-fail'
+      const artifact: import('@shared/prompt-stash').AttachedArtifact = {
+        id: ART_DOC,
+        title: 'Spec',
+        kind: 'document',
+      }
+      const annotation = makeAnnotation('ba-fail', 'button#run', 'Run')
+      const fileAtt = makeQueueAttachment('att-fail-1', 'fail.png')
+      const wireText = artifactsMod.formatAttachedArtifactsPrompt(
+        browserMod.formatBrowserAnnotationsPrompt('Should not restore', [annotation]),
+        [artifact],
+      )
+
+      const events: import('@renderer/app/events').AppEvent[] = []
+      const stopEvents = eventsMod.onAppEvent((event) => events.push(event))
+      hostMock.mockRejectedValueOnce(new Error('already sending'))
+
+      try {
+        await expect(
+          actionsMod.editQueuedMessage(
+            sessionId,
+            {
+              id: 'q-fail',
+              content: [
+                { type: 'text', text: wireText },
+                { type: 'ref', ref: { kind: 'attachment', attachment: fileAtt } },
+              ],
+            },
+            null,
+          ),
+        ).rejects.toThrow('already sending')
+
+        expect(draftsMod.readDraft(sessionId)).toBe('')
+        expect(artifactsMod.draftArtifactAttachments(sessionId)).toEqual([])
+        expect(browserMod.draftBrowserAnnotations(sessionId)).toEqual([])
+        expect(attachmentsStore.draftAttachments(sessionId)).toEqual([])
+        expect(events).toEqual([])
+      } finally {
+        stopEvents()
+      }
+    })
+  })
+
+  describe('pending session retry preserves worktree and start configuration (#7515)', () => {
+    beforeEach(() => {
+      vi.doMock('@renderer/features/session/markdown/preload', () => ({
+        loadMarkdown: () => Promise.resolve(undefined),
+        preloadRenderers: () => {},
+      }))
+    })
+
+    afterEach(() => {
+      vi.doUnmock('@renderer/features/session/markdown/preload')
+    })
+
+    const makeCreatedSummary = (
+      id: string,
+      projectPath: string,
+      agentId: AgentId = 'claude-code',
+    ): SessionSummary => ({
+      id,
+      agentId,
+      projectPath,
+      scratch: false,
+      acpSessionId: null,
+      status: 'ready',
+      title: `Session ${id}`,
+      createdAt: 100,
+      updatedAt: 200,
+      parentId: null,
+      origin: 'user',
+      attention: 'none',
+      permissionCount: 0,
+      archivedAt: null,
+      pinnedAt: null,
+      routine: null,
+      description: null,
+      missing: false,
+      branch: null,
+      pr: null,
+      cache: null,
+      model: null,
+    })
+
+    const makeCreatedSnapshot = (
+      id: string,
+      projectPath: string,
+      agentId: AgentId = 'claude-code',
+    ): SessionSnapshot => {
+      const snap = makeSnapshot(id, 1)
+      return {
+        ...snap,
+        session: {
+          ...snap.session,
+          id,
+          agentId,
+          projectPath,
+        },
+      }
+    }
+
+    const settlePendingRetry = async (predicate: () => boolean): Promise<void> => {
+      for (let i = 0; i < 40; i += 1) {
+        await flushMicrotasks()
+        if (predicate()) return
+      }
+    }
+
+    it('preserves full worktree (base, branch, repositories) and createSession options across retry, isolated from caller mutation', async () => {
+      const actionsMod = await import('@renderer/app/actions')
+      const pendingMod = await import('./pending-sessions')
+      const viewMod = await import('./view')
+      const layoutMod = await import('@renderer/features/split/layout')
+      const worktreeChoiceMod = await import('./worktree-choice')
+
+      const projectPath = '/repo/workspace'
+      viewMod.openNewSession(projectPath, 'claude-code')
+      const paneId = layoutMod.focusedPane(viewMod.useViewStore.getState().layout).id
+      worktreeChoiceMod.writeSlug('retry-worktree')
+      worktreeChoiceMod.setManualWhere(projectPath, 'worktree')
+
+      const createCalls: HostParams<'sessions.create'>[] = []
+      const retryDone = deferred<SessionSummary>()
+      hostMock.mockImplementation((method: string, params?: unknown) => {
+        if (method === 'sessions.create') {
+          createCalls.push(params as HostParams<'sessions.create'>)
+          if (createCalls.length === 1) {
+            return Promise.reject(
+              Object.assign(new Error('Sign in required'), { code: 'auth_required' }),
+            )
+          }
+          return retryDone.promise
+        }
+        if (method === 'sessions.snapshot') {
+          const sessionId = (params as { sessionId?: string } | undefined)?.sessionId ?? 'sess-wt-1'
+          return Promise.resolve(makeCreatedSnapshot(sessionId, projectPath))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      const worktree = {
+        base: 'origin/main',
+        branch: 'feat/retry-worktree',
+        repositories: ['/repo/workspace', '/repo/shared'],
+      }
+      const options = {
+        model: 'claude-opus-4-6',
+        effort: 'high',
+        'service-tier': 'fast',
+        mode: 'full-access',
+      }
+      const provider = {
+        providerId: 'prov-custom',
+        model: 'claude-opus-4-6',
+      }
+      const prompt: UserContent[] = [{ type: 'text', text: 'Investigate in isolated worktree' }]
+
+      const firstAttempt = actionsMod.createSession(
+        'claude-code',
+        projectPath,
+        null,
+        prompt,
+        options,
+        'prep-stale-1',
+        paneId,
+        worktree,
+        'reviewer',
+        null,
+        { draft: `new:${projectPath}`, text: 'Investigate in isolated worktree' },
+        provider,
+      )
+
+      // Mutate caller-owned worktree after submission to verify PendingSession keeps an isolated copy.
+      worktree.branch = 'mutated-branch'
+      worktree.repositories.push('/repo/mutated')
+
+      await firstAttempt
+
+      expect(createCalls).toHaveLength(1)
+      expect(createCalls[0]).toMatchObject({
+        agentId: 'claude-code',
+        projectPath,
+        options,
+        provider,
+        prompt,
+        worktree: {
+          base: 'origin/main',
+          branch: 'feat/retry-worktree',
+          repositories: ['/repo/workspace', '/repo/shared'],
+        },
+        role: 'reviewer',
+      })
+      expect(worktreeChoiceMod.useWorktreeChoice.getState().manual[projectPath]).toBe('worktree')
+      expect(worktreeChoiceMod.useWorktreeChoice.getState().slug).toBe('retry-worktree')
+
+      const failedPending = pendingMod.pendingForPane(
+        pendingMod.usePendingSession.getState(),
+        paneId,
+      )
+      expect(failedPending).not.toBeNull()
+      expect(failedPending?.error).toEqual({ message: 'Sign in required', code: 'auth_required' })
+      expect(failedPending?.worktree).toEqual({
+        base: 'origin/main',
+        branch: 'feat/retry-worktree',
+        repositories: ['/repo/workspace', '/repo/shared'],
+      })
+
+      actionsMod.retryPendingSession(failedPending!.id)
+      await settlePendingRetry(() => createCalls.length === 2)
+
+      expect(createCalls).toHaveLength(2)
+      expect(createCalls[1]).toMatchObject({
+        agentId: 'claude-code',
+        projectPath,
+        options,
+        provider,
+        prompt,
+        worktree: {
+          base: 'origin/main',
+          branch: 'feat/retry-worktree',
+          repositories: ['/repo/workspace', '/repo/shared'],
+        },
+        role: 'reviewer',
+      })
+      expect(createCalls[1]).not.toHaveProperty('preparedId')
+
+      retryDone.resolve(makeCreatedSummary('sess-wt-1', projectPath))
+      await settlePendingRetry(() => !pendingMod.hasPendingSessions())
+
+      expect(pendingMod.hasPendingSessions()).toBe(false)
+      expect(worktreeChoiceMod.useWorktreeChoice.getState().slug).toBeNull()
+      expect(worktreeChoiceMod.useWorktreeChoice.getState().manual[projectPath]).toBeUndefined()
+    })
+
+    it('preserves worktree across consecutive retries when a retry also fails', async () => {
+      const actionsMod = await import('@renderer/app/actions')
+      const pendingMod = await import('./pending-sessions')
+      const viewMod = await import('./view')
+      const layoutMod = await import('@renderer/features/split/layout')
+
+      const projectPath = '/repo/multi-retry'
+      viewMod.openNewSession(projectPath, 'codex')
+      const paneId = layoutMod.focusedPane(viewMod.useViewStore.getState().layout).id
+
+      const createCalls: HostParams<'sessions.create'>[] = []
+      const thirdAttempt = deferred<SessionSummary>()
+      hostMock.mockImplementation((method: string, params?: unknown) => {
+        if (method === 'sessions.create') {
+          createCalls.push(params as HostParams<'sessions.create'>)
+          if (createCalls.length === 1) {
+            return Promise.reject(new Error('first failure'))
+          }
+          if (createCalls.length === 2) {
+            return Promise.reject(new Error('second failure'))
+          }
+          return thirdAttempt.promise
+        }
+        if (method === 'sessions.snapshot') {
+          const sessionId = (params as { sessionId?: string } | undefined)?.sessionId ?? 'sess-wt-3'
+          return Promise.resolve(makeCreatedSnapshot(sessionId, projectPath, 'codex'))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      const expectedWorktree = {
+        base: 'dev',
+        branch: 'fix/multi-retry',
+        repositories: ['/repo/multi-retry/a', '/repo/multi-retry/b'],
+      }
+
+      await actionsMod.createSession(
+        'codex',
+        projectPath,
+        null,
+        [{ type: 'text', text: 'Retry twice' }],
+        { mode: 'auto' },
+        null,
+        paneId,
+        expectedWorktree,
+      )
+
+      const firstFailed = pendingMod.pendingForPane(pendingMod.usePendingSession.getState(), paneId)
+      expect(firstFailed?.error?.message).toBe('first failure')
+      expect(firstFailed?.worktree).toEqual(expectedWorktree)
+
+      // First retry also fails and must keep worktree on the replacement PendingSession entry.
+      actionsMod.retryPendingSession(firstFailed!.id)
+      await settlePendingRetry(() => {
+        const current = pendingMod.pendingForPane(pendingMod.usePendingSession.getState(), paneId)
+        return current !== null && current.id !== firstFailed!.id && current.error !== null
+      })
+
+      const secondFailed = pendingMod.pendingForPane(
+        pendingMod.usePendingSession.getState(),
+        paneId,
+      )
+      expect(secondFailed).not.toBeNull()
+      expect(secondFailed?.id).not.toBe(firstFailed?.id)
+      expect(secondFailed?.error?.message).toBe('second failure')
+      expect(secondFailed?.worktree).toEqual(expectedWorktree)
+      expect(createCalls[1]?.worktree).toEqual(expectedWorktree)
+
+      // Second retry via focused pane (no explicit id) must still forward the same worktree.
+      actionsMod.retryPendingSession()
+      await settlePendingRetry(() => createCalls.length === 3)
+
+      expect(createCalls).toHaveLength(3)
+      expect(createCalls[2]?.worktree).toEqual(expectedWorktree)
+
+      thirdAttempt.resolve(makeCreatedSummary('sess-wt-3', projectPath, 'codex'))
+      await settlePendingRetry(() => !pendingMod.hasPendingSessions())
+      expect(pendingMod.hasPendingSessions()).toBe(false)
+    })
+
+    it('keeps worktree omitted for non-worktree sessions and preserves remote hostId and null provider on retry', async () => {
+      const actionsMod = await import('@renderer/app/actions')
+      const pendingMod = await import('./pending-sessions')
+      const viewMod = await import('./view')
+      const layoutMod = await import('@renderer/features/split/layout')
+
+      const localProject = '/repo/local-only'
+      viewMod.openNewSession(localProject, 'claude-code')
+      const paneId = layoutMod.focusedPane(viewMod.useViewStore.getState().layout).id
+
+      const localCalls: HostParams<'sessions.create'>[] = []
+      const localRetryDone = deferred<SessionSummary>()
+      hostMock.mockImplementation((method: string, params?: unknown) => {
+        if (method === 'sessions.create') {
+          localCalls.push(params as HostParams<'sessions.create'>)
+          if (localCalls.length === 1) return Promise.reject(new Error('transient error'))
+          return localRetryDone.promise
+        }
+        if (method === 'sessions.snapshot') {
+          const sessionId =
+            (params as { sessionId?: string } | undefined)?.sessionId ?? 'sess-local-1'
+          return Promise.resolve(makeCreatedSnapshot(sessionId, localProject))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      await actionsMod.createSession(
+        'claude-code',
+        localProject,
+        null,
+        [{ type: 'text', text: 'Normal local session' }],
+        null,
+        null,
+        paneId,
+        null,
+      )
+
+      const failedLocal = pendingMod.pendingForPane(pendingMod.usePendingSession.getState(), paneId)
+      expect(failedLocal?.worktree).toBeNull()
+      expect(localCalls[0]).not.toHaveProperty('worktree')
+
+      actionsMod.retryPendingSession(failedLocal!.id)
+      await settlePendingRetry(() => localCalls.length === 2)
+
+      expect(localCalls[1]).not.toHaveProperty('worktree')
+      localRetryDone.resolve(makeCreatedSummary('sess-local-1', localProject))
+      await settlePendingRetry(() => !pendingMod.hasPendingSessions())
+
+      // Remote scratch session (projectPath: null, targetHostId set, provider explicitly null).
+      const REMOTE_HOST = 'c'.repeat(32)
+      viewMod.openNewSession(null, 'claude-code', true, REMOTE_HOST)
+      const remotePaneId = layoutMod.focusedPane(viewMod.useViewStore.getState().layout).id
+
+      const remoteCalls: Array<{ hostId: string | null; params: HostParams<'sessions.create'> }> =
+        []
+      const remoteRetryDone = deferred<SessionSummary>()
+      hostAtMock.mockImplementation((hostId: string | null, method: string, params?: unknown) => {
+        if (method === 'sessions.create') {
+          remoteCalls.push({ hostId, params: params as HostParams<'sessions.create'> })
+          if (remoteCalls.length === 1) return Promise.reject(new Error('remote start failed'))
+          return remoteRetryDone.promise
+        }
+        return Promise.resolve(undefined)
+      })
+
+      await actionsMod.createSession(
+        'claude-code',
+        null,
+        null,
+        [{ type: 'text', text: 'Remote scratch' }],
+        { effort: 'medium' },
+        null,
+        remotePaneId,
+        null,
+        null,
+        REMOTE_HOST,
+        null,
+        null,
+      )
+
+      const failedRemote = pendingMod.pendingForPane(
+        pendingMod.usePendingSession.getState(),
+        remotePaneId,
+      )
+      expect(failedRemote?.hostId).toBe(REMOTE_HOST)
+      expect(failedRemote?.provider).toBeNull()
+      expect(failedRemote?.worktree).toBeNull()
+
+      actionsMod.retryPendingSession(failedRemote!.id)
+      await settlePendingRetry(() => remoteCalls.length === 2)
+
+      expect(remoteCalls[1]).toEqual({
+        hostId: REMOTE_HOST,
+        params: expect.objectContaining({
+          agentId: 'claude-code',
+          projectPath: null,
+          options: { effort: 'medium' },
+          provider: null,
+        }),
+      })
+      expect(remoteCalls[1]?.params).not.toHaveProperty('worktree')
+
+      remoteRetryDone.resolve(makeCreatedSummary('sess-remote-1', '/tmp/scratch'))
+      await settlePendingRetry(() => !pendingMod.hasPendingSessions())
+      expect(pendingMod.hasPendingSessions()).toBe(false)
+    })
+
+    it('preserves base-only worktree without adding undefined optional keys across retry', async () => {
+      const actionsMod = await import('@renderer/app/actions')
+      const pendingMod = await import('./pending-sessions')
+      const viewMod = await import('./view')
+      const layoutMod = await import('@renderer/features/split/layout')
+
+      const projectPath = '/repo/base-only'
+      viewMod.openNewSession(projectPath, 'claude-code')
+      const paneId = layoutMod.focusedPane(viewMod.useViewStore.getState().layout).id
+
+      const createCalls: HostParams<'sessions.create'>[] = []
+      const retryDone = deferred<SessionSummary>()
+      hostMock.mockImplementation((method: string, params?: unknown) => {
+        if (method === 'sessions.create') {
+          createCalls.push(params as HostParams<'sessions.create'>)
+          if (createCalls.length === 1) return Promise.reject(new Error('temporary error'))
+          return retryDone.promise
+        }
+        if (method === 'sessions.snapshot') {
+          const sessionId =
+            (params as { sessionId?: string } | undefined)?.sessionId ?? 'sess-base-only'
+          return Promise.resolve(makeCreatedSnapshot(sessionId, projectPath))
+        }
+        return Promise.resolve(undefined)
+      })
+
+      await actionsMod.createSession(
+        'claude-code',
+        projectPath,
+        null,
+        [{ type: 'text', text: 'Base only worktree' }],
+        null,
+        null,
+        paneId,
+        { base: 'main' },
+      )
+
+      const failed = pendingMod.pendingForPane(pendingMod.usePendingSession.getState(), paneId)
+      expect(failed?.worktree).toEqual({ base: 'main' })
+      expect(Object.keys(failed?.worktree ?? {})).toEqual(['base'])
+
+      actionsMod.retryPendingSession(failed!.id)
+      await settlePendingRetry(() => createCalls.length === 2)
+
+      expect(createCalls[1]?.worktree).toEqual({ base: 'main' })
+      expect(Object.keys(createCalls[1]?.worktree ?? {})).toEqual(['base'])
+
+      retryDone.resolve(makeCreatedSummary('sess-base-only', projectPath))
+      await settlePendingRetry(() => !pendingMod.hasPendingSessions())
+      expect(pendingMod.hasPendingSessions()).toBe(false)
     })
   })
 })

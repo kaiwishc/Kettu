@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createExec, type Exec } from './exec'
-import { commitFiles, discardFiles } from './operations'
+import { commitFiles, discardFiles, resolveChangeTargets } from './operations'
 import { createGitService } from './service'
 
 const ENV = {
@@ -32,6 +32,10 @@ const ENV = {
 
 function gitSync(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: ENV, encoding: 'utf8' }).trim()
+}
+
+function gitShortStatus(cwd: string): string {
+  return execFileSync('git', ['status', '--short'], { cwd, env: ENV, encoding: 'utf8' }).trimEnd()
 }
 
 function gitShow(cwd: string, spec: string): string | null {
@@ -1094,5 +1098,626 @@ describe('discarding deleted files with path occupancy conflicts (#7529)', () =>
     expect((await lstat(path.join(fixture.repo, 'folder', 'a'))).isFile()).toBe(true)
     expect(await readFile(path.join(fixture.repo, 'folder', 'a'), 'utf8')).toBe('orig-a\n')
     expect(await readFile(path.join(extTarget, 'stay'), 'utf8')).toBe('stay\n')
+  })
+})
+
+describe('staged deletion with coexisting same-name untracked file (#7530)', () => {
+  const cleanups: (() => Promise<void>)[] = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!()
+    }
+  })
+
+  it('refuses ambiguous path-only actions and preserves the working-tree file when discarding only the staged deletion', async () => {
+    const fixture = await createRepoFixture({ a: 'original\n', other: 'other-orig\n' })
+    cleanups.push(() => fixture.cleanup())
+
+    gitSync(fixture.repo, 'rm', '--cached', '-q', 'a')
+    await writeFile(path.join(fixture.repo, 'a'), 'new\n')
+    await writeFile(path.join(fixture.repo, 'other'), 'other-mod\n')
+
+    expect(gitSync(fixture.repo, 'status', '--short')).toBe('D  a\n M other\n?? a')
+
+    const service = createGitService({ env: ENV, log: () => {} }, { exec: fixture.exec })
+    cleanups.push(() => service.dispose())
+
+    // `changes()` reports both records with accurate line counts (not leaking deletion counts onto untracked).
+    const listed = await service.changes(fixture.repo)
+    const aEntries = listed.filter((file) => file.path === 'a')
+    expect(aEntries).toEqual([
+      expect.objectContaining({ path: 'a', status: 'deleted', insertions: 0, deletions: 1 }),
+      expect.objectContaining({
+        path: 'a',
+        status: 'untracked',
+        insertions: null,
+        deletions: null,
+      }),
+    ])
+
+    fixture.calls.length = 0
+
+    // Path-only discard, multi-file discard, commit, and commitContext all refuse ambiguous `'a'`.
+    await expect(service.discardChanges(fixture.repo, ['a'])).rejects.toThrow(
+      /matches multiple change entries/i,
+    )
+    await expect(service.discardChanges(fixture.repo, ['other', 'a'])).rejects.toThrow(
+      /matches multiple change entries/i,
+    )
+    await expect(service.commitChanges(fixture.repo, 'ambiguous', ['a'])).rejects.toThrow(
+      /matches multiple change entries/i,
+    )
+    await expect(service.commitContext(fixture.repo, ['a'])).rejects.toThrow(
+      /matches multiple change entries/i,
+    )
+
+    // Wrong status also fails closed without touching disk or index.
+    await expect(
+      service.discardChanges(fixture.repo, [{ path: 'a', status: 'modified' }]),
+    ).rejects.toThrow(/changed state/i)
+
+    const blockedWrites = fixture.calls.filter(
+      (call) =>
+        call.file === 'git' &&
+        call.args.some(
+          (arg) =>
+            arg === 'rm' ||
+            arg === 'restore' ||
+            arg === 'clean' ||
+            arg === 'add' ||
+            arg === 'commit',
+        ),
+    )
+    expect(blockedWrites).toEqual([])
+    expect(await readFile(path.join(fixture.repo, 'a'), 'utf8')).toBe('new\n')
+    expect(await readFile(path.join(fixture.repo, 'other'), 'utf8')).toBe('other-mod\n')
+    expect(gitSync(fixture.repo, 'status', '--short')).toBe('D  a\n M other\n?? a')
+
+    // Discarding only `{ path: 'a', status: 'deleted' }` restores the index entry without touching worktree `a`.
+    fixture.calls.length = 0
+    await service.discardChanges(fixture.repo, [{ path: 'a', status: 'deleted' }])
+
+    const writeCalls = fixture.calls.filter(
+      (call) =>
+        call.file === 'git' &&
+        call.args.some((arg) => arg === 'rm' || arg === 'restore' || arg === 'clean'),
+    )
+    expect(writeCalls).toEqual([
+      {
+        file: 'git',
+        args: ['--literal-pathspecs', 'restore', '--source=HEAD', '--staged', '--', 'a'],
+      },
+    ])
+    expect(await readFile(path.join(fixture.repo, 'a'), 'utf8')).toBe('new\n')
+    expect(gitShow(fixture.repo, ':a')).toBe('original')
+    expect(gitShortStatus(fixture.repo)).toBe(' M a\n M other')
+
+    // Replaying the stale `{ path: 'a', status: 'deleted' }` selection refuses instead of discarding ` M a`.
+    await expect(
+      service.discardChanges(fixture.repo, [{ path: 'a', status: 'deleted' }]),
+    ).rejects.toThrow(/changed state/i)
+    expect(await readFile(path.join(fixture.repo, 'a'), 'utf8')).toBe('new\n')
+  })
+
+  it('handles unchanged staged deletion, untracked-only discard, and combined both-record discard cleanly', async () => {
+    // 1. Unchanged file after `git rm --cached a`: discarding staged deletion leaves repo clean and file intact.
+    const unchangedFixture = await createRepoFixture({ a: 'original\n' })
+    cleanups.push(() => unchangedFixture.cleanup())
+    gitSync(unchangedFixture.repo, 'rm', '--cached', '-q', 'a')
+    expect(gitSync(unchangedFixture.repo, 'status', '--short')).toBe('D  a\n?? a')
+
+    const unchangedService = createGitService(
+      { env: ENV, log: () => {} },
+      { exec: unchangedFixture.exec },
+    )
+    cleanups.push(() => unchangedService.dispose())
+
+    await unchangedService.discardChanges(unchangedFixture.repo, [{ path: 'a', status: 'deleted' }])
+    expect(await readFile(path.join(unchangedFixture.repo, 'a'), 'utf8')).toBe('original\n')
+    expect(gitSync(unchangedFixture.repo, 'status', '--short')).toBe('')
+
+    // 2. Discarding only `{ path: 'a', status: 'untracked' }` deletes the working-tree file and keeps `D  a`.
+    const untrackedOnlyFixture = await createRepoFixture({ a: 'original\n' })
+    cleanups.push(() => untrackedOnlyFixture.cleanup())
+    gitSync(untrackedOnlyFixture.repo, 'rm', '--cached', '-q', 'a')
+    await writeFile(path.join(untrackedOnlyFixture.repo, 'a'), 'new\n')
+
+    const untrackedOnlyService = createGitService(
+      { env: ENV, log: () => {} },
+      { exec: untrackedOnlyFixture.exec },
+    )
+    cleanups.push(() => untrackedOnlyService.dispose())
+
+    await untrackedOnlyService.discardChanges(untrackedOnlyFixture.repo, [
+      { path: 'a', status: 'untracked' },
+    ])
+    await expect(lstat(path.join(untrackedOnlyFixture.repo, 'a'))).rejects.toThrow()
+    expect(gitSync(untrackedOnlyFixture.repo, 'status', '--short')).toBe('D  a')
+    // Stale untracked selection now refuses without undoing `D  a`.
+    await expect(
+      untrackedOnlyService.discardChanges(untrackedOnlyFixture.repo, [
+        { path: 'a', status: 'untracked' },
+      ]),
+    ).rejects.toThrow(/changed state/i)
+    expect(gitSync(untrackedOnlyFixture.repo, 'status', '--short')).toBe('D  a')
+
+    // 3. Selecting both `{ path: 'a', status: 'deleted' }` and `{ path: 'a', status: 'untracked' }`
+    // restores `a` back to HEAD in both index and working tree (in either selection order).
+    for (const order of [
+      [
+        { path: 'a', status: 'deleted' as const },
+        { path: 'a', status: 'untracked' as const },
+      ],
+      [
+        { path: 'a', status: 'untracked' as const },
+        { path: 'a', status: 'deleted' as const },
+      ],
+    ]) {
+      const bothFixture = await createRepoFixture({ a: 'original\n' })
+      cleanups.push(() => bothFixture.cleanup())
+      gitSync(bothFixture.repo, 'rm', '--cached', '-q', 'a')
+      await writeFile(path.join(bothFixture.repo, 'a'), 'new\n')
+
+      const bothService = createGitService({ env: ENV, log: () => {} }, { exec: bothFixture.exec })
+      cleanups.push(() => bothService.dispose())
+
+      await bothService.discardChanges(bothFixture.repo, order)
+      expect(await readFile(path.join(bothFixture.repo, 'a'), 'utf8')).toBe('original\n')
+      expect(gitSync(bothFixture.repo, 'status', '--short')).toBe('')
+    }
+  })
+
+  it('protects direct discardFiles callers and supports mixed batches with staged-only and full restores', async () => {
+    const fixture = await createRepoFixture({ a: 'original-a\n', b: 'original-b\n' })
+    cleanups.push(() => fixture.cleanup())
+
+    gitSync(fixture.repo, 'rm', '--cached', '-q', 'a')
+    await writeFile(path.join(fixture.repo, 'a'), 'new-a\n')
+    await writeFile(path.join(fixture.repo, 'b'), 'modified-b\n')
+
+    await discardFiles(fixture.exec, fixture.repo, [
+      { path: 'a', oldPath: null, status: 'deleted', insertions: null, deletions: null },
+      { path: 'b', oldPath: null, status: 'modified', insertions: null, deletions: null },
+    ])
+
+    expect(await readFile(path.join(fixture.repo, 'a'), 'utf8')).toBe('new-a\n')
+    expect(await readFile(path.join(fixture.repo, 'b'), 'utf8')).toBe('original-b\n')
+    expect(gitShortStatus(fixture.repo)).toBe(' M a')
+  })
+
+  it('handles nested glob-like paths, symlinks, index-only D/F conflicts, and >500-entry status lists safely', async () => {
+    // 1. Nested path with spaces and glob metacharacters.
+    const specialPath = 'dir/a [1]*?.txt'
+    const specialFixture = await createRepoFixture({ [specialPath]: 'orig\n' })
+    cleanups.push(() => specialFixture.cleanup())
+    gitSync(specialFixture.repo, 'rm', '--cached', '-q', '--', specialPath)
+    await writeFile(path.join(specialFixture.repo, ...specialPath.split('/')), 'new-special\n')
+
+    const specialService = createGitService(
+      { env: ENV, log: () => {} },
+      { exec: specialFixture.exec },
+    )
+    cleanups.push(() => specialService.dispose())
+
+    await expect(specialService.discardChanges(specialFixture.repo, [specialPath])).rejects.toThrow(
+      /matches multiple change entries/i,
+    )
+    await specialService.discardChanges(specialFixture.repo, [
+      { path: specialPath, status: 'deleted' },
+    ])
+    expect(await readFile(path.join(specialFixture.repo, ...specialPath.split('/')), 'utf8')).toBe(
+      'new-special\n',
+    )
+    expect(gitShow(specialFixture.repo, `:${specialPath}`)).toBe('orig')
+
+    // 2. Symlink to external directory replacing `a` after `git rm --cached a`.
+    const extRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-git-7530-ext-')))
+    cleanups.push(() => rm(extRoot, { recursive: true, force: true }))
+    await writeFile(path.join(extRoot, 'keep'), 'external-data\n')
+
+    const linkFixture = await createRepoFixture({ a: 'original\n' })
+    cleanups.push(() => linkFixture.cleanup())
+    gitSync(linkFixture.repo, 'rm', '--cached', '-q', 'a')
+    await rm(path.join(linkFixture.repo, 'a'))
+    await symlink(extRoot, path.join(linkFixture.repo, 'a'))
+
+    const linkService = createGitService({ env: ENV, log: () => {} }, { exec: linkFixture.exec })
+    cleanups.push(() => linkService.dispose())
+
+    await linkService.discardChanges(linkFixture.repo, [{ path: 'a', status: 'deleted' }])
+    expect((await lstat(path.join(linkFixture.repo, 'a'))).isSymbolicLink()).toBe(true)
+    expect(await readlink(path.join(linkFixture.repo, 'a'))).toBe(extRoot)
+    expect(await readFile(path.join(extRoot, 'keep'), 'utf8')).toBe('external-data\n')
+    expect(gitShortStatus(linkFixture.repo)).toBe(' T a')
+
+    // 3. Index-only D/F conflict (`1 AD a/staged`) still blocks staged-only restore of `a`.
+    const dfFixture = await createRepoFixture({ a: 'original\n' })
+    cleanups.push(() => dfFixture.cleanup())
+    gitSync(dfFixture.repo, 'rm', '-q', 'a')
+    await mkdir(path.join(dfFixture.repo, 'a'))
+    await writeFile(path.join(dfFixture.repo, 'a', 'staged'), 'index-only\n')
+    gitSync(dfFixture.repo, 'add', 'a/staged')
+    await rm(path.join(dfFixture.repo, 'a'), { recursive: true })
+    await writeFile(path.join(dfFixture.repo, 'a'), 'new-file\n')
+
+    const dfService = createGitService({ env: ENV, log: () => {} }, { exec: dfFixture.exec })
+    cleanups.push(() => dfService.dispose())
+
+    await expect(
+      dfService.discardChanges(dfFixture.repo, [{ path: 'a', status: 'deleted' }]),
+    ).rejects.toThrow(/Cannot discard a alone.*a/i)
+    expect(await readFile(path.join(dfFixture.repo, 'a'), 'utf8')).toBe('new-file\n')
+    expect(gitShow(dfFixture.repo, ':a/staged')).toBe('index-only')
+
+    // 4. Past the 500-entry UI `changes()` limit, `selectChanges` still sees untracked `z` so
+    // ambiguity rejection and staged-only restore work without truncation.
+    const bulkFixture = await createRepoFixture({ z: 'original-z\n' })
+    cleanups.push(() => bulkFixture.cleanup())
+    await mkdir(path.join(bulkFixture.repo, 'bulk'))
+    await Promise.all(
+      Array.from({ length: 505 }, (_, i) =>
+        writeFile(path.join(bulkFixture.repo, 'bulk', `f-${String(i).padStart(3, '0')}`), 'x\n'),
+      ),
+    )
+    gitSync(bulkFixture.repo, 'rm', '--cached', '-q', 'z')
+    await writeFile(path.join(bulkFixture.repo, 'z'), 'new-z\n')
+
+    const bulkService = createGitService({ env: ENV, log: () => {} }, { exec: bulkFixture.exec })
+    cleanups.push(() => bulkService.dispose())
+
+    await expect(bulkService.discardChanges(bulkFixture.repo, ['z'])).rejects.toThrow(
+      /matches multiple change entries/i,
+    )
+    await bulkService.discardChanges(bulkFixture.repo, [{ path: 'z', status: 'deleted' }])
+    expect(await readFile(path.join(bulkFixture.repo, 'z'), 'utf8')).toBe('new-z\n')
+    expect(gitShow(bulkFixture.repo, ':z')).toBe('original-z')
+
+    // 5. Pure `resolveChangeTargets` disambiguates records and refuses mismatched/ambiguous inputs.
+    const sampleChanges = [
+      { path: 'a', oldPath: null, status: 'deleted' as const, insertions: 0, deletions: 1 },
+      { path: 'a', oldPath: null, status: 'untracked' as const, insertions: null, deletions: null },
+    ]
+    expect(() => resolveChangeTargets(sampleChanges, new Set(), ['a'])).toThrow(
+      /matches multiple change entries/i,
+    )
+    expect(
+      resolveChangeTargets(sampleChanges, new Set(), [{ path: 'a', status: 'deleted' }]),
+    ).toEqual([sampleChanges[0]])
+    expect(
+      resolveChangeTargets(sampleChanges, new Set(), [{ path: 'a', status: 'untracked' }]),
+    ).toEqual([sampleChanges[1]])
+    expect(
+      resolveChangeTargets(sampleChanges, new Set(), [
+        { path: 'a', status: 'deleted' },
+        { path: 'a', status: 'untracked' },
+      ]),
+    ).toEqual(sampleChanges)
+  })
+})
+
+describe('pushed branch without upstream tracking (#7707)', () => {
+  const cleanups: (() => Promise<void>)[] = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!()
+    }
+  })
+
+  async function createRemoteFixture(): Promise<{
+    root: string
+    bare: string
+    local: string
+    peer: string
+    exec: Exec
+    cleanup(): Promise<void>
+  }> {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), 'kettu-git-no-u-')))
+    const bare = path.join(root, 'origin.git')
+    const local = path.join(root, 'local')
+    const peer = path.join(root, 'peer')
+
+    gitSync(root, 'init', '-q', '--bare', bare)
+    gitSync(root, 'clone', '-q', bare, local)
+    gitSync(local, 'checkout', '-q', '-b', 'main')
+    await writeFile(path.join(local, 'README.md'), 'init\n')
+    gitSync(local, 'add', 'README.md')
+    gitSync(local, 'commit', '-q', '-m', 'Initial commit')
+    gitSync(local, 'push', '-q', '-u', 'origin', 'main')
+    gitSync(bare, 'symbolic-ref', 'HEAD', 'refs/heads/main')
+    gitSync(local, 'remote', 'set-head', 'origin', 'main')
+
+    gitSync(root, 'clone', '-q', bare, peer)
+
+    const runner = createExec(() => ENV)
+    return {
+      root,
+      bare,
+      local,
+      peer,
+      exec: runner.exec,
+      async cleanup() {
+        runner.killAll()
+        await rm(root, { recursive: true, force: true })
+      },
+    }
+  }
+
+  it('detects pushed branches without -u across status, repositories, push, pull, incoming, and packed-refs', async () => {
+    const fixture = await createRemoteFixture()
+    cleanups.push(() => fixture.cleanup())
+
+    const service = createGitService({ env: ENV, log: () => {} }, { exec: fixture.exec })
+    cleanups.push(() => service.dispose())
+
+    // 1. Local-only branch (not yet on origin): upstream is null, setUpstream is true.
+    gitSync(fixture.local, 'checkout', '-q', '-b', 'feat/no-u')
+    await writeFile(path.join(fixture.local, 'feat.txt'), 'v1\n')
+    gitSync(fixture.local, 'add', 'feat.txt')
+    gitSync(fixture.local, 'commit', '-q', '-m', 'feat: first commit')
+    const firstOid = gitSync(fixture.local, 'rev-parse', 'HEAD')
+
+    const unpublished = await service.status(fixture.local)
+    expect(unpublished.upstream).toBeNull()
+    expect(unpublished.push).toMatchObject({
+      kind: 'remote',
+      remote: 'origin',
+      branch: 'feat/no-u',
+      setUpstream: true,
+    })
+    expect(unpublished.commits).toEqual([expect.objectContaining({ oid: firstOid, pushed: false })])
+
+    // 2. Push WITHOUT -u: no branch.<name>.remote config, yet refs/remotes/origin/feat/no-u exists.
+    gitSync(fixture.local, 'push', '-q', 'origin', 'feat/no-u')
+    expect(() => gitSync(fixture.local, 'config', '--get', 'branch.feat/no-u.remote')).toThrow()
+
+    const pushed = await service.status(fixture.local)
+    expect(pushed.upstream).toEqual({ name: 'origin/feat/no-u', ahead: 0, behind: 0 })
+    expect(pushed.push).toMatchObject({
+      kind: 'remote',
+      remote: 'origin',
+      branch: 'feat/no-u',
+      setUpstream: false,
+    })
+    expect(pushed.commits).toEqual([expect.objectContaining({ oid: firstOid, pushed: true })])
+
+    // Also works when refs are packed into packed-refs (no loose ref file) and in repository summaries.
+    gitSync(fixture.local, 'pack-refs', '--all')
+    const packedService = createGitService({ env: ENV, log: () => {} }, { exec: fixture.exec })
+    cleanups.push(() => packedService.dispose())
+    const [summary] = await packedService.repositories([
+      { root: fixture.local, name: 'local', source: 'root' },
+    ])
+    expect(summary).toMatchObject({
+      branch: 'feat/no-u',
+      upstream: 'origin/feat/no-u',
+      ahead: 0,
+      behind: 0,
+    })
+
+    // 3. New local commit -> ahead: 1, setUpstream stays false, push updates remote cleanly.
+    await writeFile(path.join(fixture.local, 'feat.txt'), 'v2\n')
+    gitSync(fixture.local, 'add', 'feat.txt')
+    gitSync(fixture.local, 'commit', '-q', '-m', 'feat: second commit')
+    const secondOid = gitSync(fixture.local, 'rev-parse', 'HEAD')
+
+    const aheadStatus = await service.status(fixture.local)
+    expect(aheadStatus.upstream).toEqual({ name: 'origin/feat/no-u', ahead: 1, behind: 0 })
+    expect(aheadStatus.push).toMatchObject({
+      kind: 'remote',
+      remote: 'origin',
+      branch: 'feat/no-u',
+      setUpstream: false,
+    })
+    expect(aheadStatus.commits.map((c) => ({ oid: c.oid, pushed: c.pushed }))).toEqual([
+      { oid: secondOid, pushed: false },
+      { oid: firstOid, pushed: true },
+    ])
+
+    const pushOp = await service.push(fixture.local, { remote: 'origin', branch: 'feat/no-u' })
+    expect(pushOp.status.upstream).toEqual({ name: 'origin/feat/no-u', ahead: 0, behind: 0 })
+    expect(pushOp.status.commits.every((c) => c.pushed)).toBe(true)
+
+    // 4. Remote advances from peer -> fetch shows behind: 1, incoming lists commit, pull fast-forwards without tracking config.
+    gitSync(fixture.peer, 'fetch', '-q', 'origin')
+    gitSync(fixture.peer, 'checkout', '-q', 'feat/no-u')
+    await writeFile(path.join(fixture.peer, 'peer.txt'), 'from peer\n')
+    gitSync(fixture.peer, 'add', 'peer.txt')
+    gitSync(fixture.peer, 'commit', '-q', '-m', 'feat: peer commit')
+    gitSync(fixture.peer, 'push', '-q', 'origin', 'feat/no-u')
+    const peerOid = gitSync(fixture.peer, 'rev-parse', 'HEAD')
+
+    await service.fetch(fixture.local)
+    const behindStatus = await service.status(fixture.local)
+    expect(behindStatus.upstream).toEqual({ name: 'origin/feat/no-u', ahead: 0, behind: 1 })
+    expect(behindStatus.push).toMatchObject({ setUpstream: false })
+
+    const incoming = await service.incoming(fixture.local, 'upstream')
+    expect(incoming).toEqual([
+      expect.objectContaining({ oid: peerOid, subject: 'feat: peer commit' }),
+    ])
+
+    await expect(
+      service.push(fixture.local, { remote: 'origin', branch: 'feat/no-u' }),
+    ).rejects.toThrow()
+
+    const pullOp = await service.pull(fixture.local)
+    expect(pullOp.status.head.oid).toBe(peerOid)
+    expect(pullOp.status.upstream).toEqual({ name: 'origin/feat/no-u', ahead: 0, behind: 0 })
+
+    // 5. Diverged branch without -u: both pull and push refuse safely.
+    await writeFile(path.join(fixture.local, 'local-div.txt'), 'local\n')
+    gitSync(fixture.local, 'add', 'local-div.txt')
+    gitSync(fixture.local, 'commit', '-q', '-m', 'local diverge')
+
+    await writeFile(path.join(fixture.peer, 'peer-div.txt'), 'peer\n')
+    gitSync(fixture.peer, 'add', 'peer-div.txt')
+    gitSync(fixture.peer, 'commit', '-q', '-m', 'peer diverge')
+    gitSync(fixture.peer, 'push', '-q', 'origin', 'feat/no-u')
+
+    await service.fetch(fixture.local)
+    const diverged = await service.status(fixture.local)
+    expect(diverged.upstream).toEqual({ name: 'origin/feat/no-u', ahead: 1, behind: 1 })
+    await expect(service.pull(fixture.local)).rejects.toThrow()
+    await expect(
+      service.push(fixture.local, { remote: 'origin', branch: 'feat/no-u' }),
+    ).rejects.toThrow()
+  })
+
+  it('guards against prefix collisions, case-only ref collisions, and pruned gone upstreams', async () => {
+    const fixture = await createRemoteFixture()
+    cleanups.push(() => fixture.cleanup())
+
+    const service = createGitService({ env: ENV, log: () => {} }, { exec: fixture.exec })
+    cleanups.push(() => service.dispose())
+
+    // Push `feat/sub` without -u, remove the local ref so only `refs/remotes/origin/feat/sub` exists,
+    // then create unpushed local `feat`: prefix match must NOT treat `feat` as published.
+    gitSync(fixture.local, 'checkout', '-q', '-b', 'feat/sub')
+    await writeFile(path.join(fixture.local, 'sub.txt'), 'sub\n')
+    gitSync(fixture.local, 'add', 'sub.txt')
+    gitSync(fixture.local, 'commit', '-q', '-m', 'sub')
+    gitSync(fixture.local, 'push', '-q', 'origin', 'feat/sub')
+    gitSync(fixture.local, 'checkout', '-q', 'main')
+    gitSync(fixture.local, 'branch', '-D', 'feat/sub')
+    gitSync(fixture.local, 'checkout', '-q', '-b', 'feat')
+
+    const prefixStatus = await service.status(fixture.local)
+    expect(prefixStatus.upstream).toBeNull()
+    expect(prefixStatus.push).toMatchObject({ setUpstream: true })
+
+    // Push `CaseBranch` (uppercase) without -u, remove local `CaseBranch` so `refs/remotes/origin/CaseBranch`
+    // stays as a loose ref, then create unpushed lowercase `casebranch`: must NOT match on case-insensitive FS.
+    gitSync(fixture.local, 'checkout', '-q', '-b', 'CaseBranch', 'main')
+    await writeFile(path.join(fixture.local, 'case.txt'), 'case\n')
+    gitSync(fixture.local, 'add', 'case.txt')
+    gitSync(fixture.local, 'commit', '-q', '-m', 'case')
+    gitSync(fixture.local, 'push', '-q', 'origin', 'CaseBranch')
+    gitSync(fixture.local, 'checkout', '-q', 'main')
+    gitSync(fixture.local, 'branch', '-D', 'CaseBranch')
+
+    gitSync(fixture.local, 'checkout', '-q', '-b', 'casebranch', 'main')
+    const lowerStatus = await service.status(fixture.local)
+    expect(lowerStatus.upstream).toBeNull()
+    expect(lowerStatus.push).toMatchObject({ setUpstream: true })
+
+    // Local unpushed branch `gone-branch` whose configured upstream was pruned stays upstream: null, setUpstream: false.
+    gitSync(fixture.local, 'checkout', '-q', '-b', 'gone-branch', 'main')
+    await writeFile(path.join(fixture.local, 'gone.txt'), 'gone\n')
+    gitSync(fixture.local, 'add', 'gone.txt')
+    gitSync(fixture.local, 'commit', '-q', '-m', 'gone')
+    gitSync(fixture.local, 'push', '-q', '-u', 'origin', 'gone-branch')
+    gitSync(fixture.peer, 'push', '-q', 'origin', ':gone-branch')
+    gitSync(fixture.local, 'fetch', '-q', '--prune', 'origin')
+
+    const goneStatus = await service.status(fixture.local)
+    expect(goneStatus.upstream).toBeNull()
+    expect(goneStatus.push).toMatchObject({
+      kind: 'remote',
+      remote: 'origin',
+      branch: 'gone-branch',
+      setUpstream: false,
+    })
+  })
+
+  it('allows GitHub createPullRequest directly when a branch was pushed without -u (#7707)', async () => {
+    const fixture = await createRemoteFixture()
+    cleanups.push(() => fixture.cleanup())
+
+    gitSync(fixture.local, 'checkout', '-q', '-b', 'feat/gh-no-u')
+    await writeFile(path.join(fixture.local, 'gh.txt'), 'gh\n')
+    gitSync(fixture.local, 'add', 'gh.txt')
+    gitSync(fixture.local, 'commit', '-q', '-m', 'feat: github pr without -u')
+    gitSync(fixture.local, 'push', '-q', 'origin', 'feat/gh-no-u')
+    // Point origin URL to a GitHub remote after pushing to the local bare repo so gh PR creation runs.
+    gitSync(fixture.local, 'remote', 'set-url', 'origin', 'https://github.com/octo/repo.git')
+
+    const ghCalls: string[][] = []
+    const prUrl = 'https://github.com/octo/repo/pull/99'
+    const exec: Exec = async (file, args, opts) => {
+      if (file === 'gh') {
+        ghCalls.push([...args])
+        if (args[0] === '--version') {
+          return { code: 0, stdout: 'gh version 2.80.0\n', stderr: '', failure: null, message: '' }
+        }
+        if (args[0] === 'auth') {
+          return {
+            code: 0,
+            stdout: 'Logged in to github.com account octo (keyring)\nActive account: true\n',
+            stderr: '',
+            failure: null,
+            message: '',
+          }
+        }
+        if (args[0] === 'pr' && args[1] === 'create') {
+          return { code: 0, stdout: `${prUrl}\n`, stderr: '', failure: null, message: '' }
+        }
+        if (args[0] === 'pr' && args[1] === 'view') {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              number: 99,
+              title: 'Add feature',
+              state: 'OPEN',
+              isDraft: false,
+              isCrossRepository: false,
+              url: prUrl,
+              headRefName: 'feat/gh-no-u',
+              baseRefName: 'main',
+              headRefOid: gitSync(fixture.local, 'rev-parse', 'HEAD'),
+              reviewDecision: null,
+              mergeStateStatus: 'CLEAN',
+              statusCheckRollup: [],
+              updatedAt: '2026-12-20T01:00:00Z',
+              author: { login: 'octo', name: 'Octo', __typename: 'User' },
+              createdAt: '2026-12-20T01:00:00Z',
+              mergedAt: null,
+              closedAt: null,
+              additions: 1,
+              deletions: 0,
+              changedFiles: 1,
+            }),
+            stderr: '',
+            failure: null,
+            message: '',
+          }
+        }
+        if (args[0] === 'pr' && args[1] === 'list') {
+          return { code: 0, stdout: '[]', stderr: '', failure: null, message: '' }
+        }
+      }
+      return fixture.exec(file, args, opts)
+    }
+
+    const service = createGitService({ env: ENV, log: () => {} }, { exec })
+    cleanups.push(() => service.dispose())
+
+    const status = await service.status(fixture.local)
+    expect(status.upstream).toEqual({ name: 'origin/feat/gh-no-u', ahead: 0, behind: 0 })
+    expect(status.push).toMatchObject({
+      kind: 'remote',
+      remote: 'origin',
+      branch: 'feat/gh-no-u',
+      setUpstream: false,
+    })
+
+    const created = await service.createPullRequest(fixture.local, {
+      title: 'Add feature',
+      body: 'Body',
+      base: 'main',
+      draft: false,
+    })
+    expect(created.number).toBe(99)
+    expect(created.head).toBe('feat/gh-no-u')
+    expect(
+      ghCalls.some(
+        (args) =>
+          args[0] === 'pr' &&
+          args[1] === 'create' &&
+          args.includes('--repo=octo/repo') &&
+          args.includes('--head=feat/gh-no-u'),
+      ),
+    ).toBe(true)
   })
 })

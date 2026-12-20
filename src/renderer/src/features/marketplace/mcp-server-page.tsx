@@ -36,7 +36,7 @@ import { AgentMark } from '@renderer/components/agents/agent-mark'
 import { Dialog } from '@renderer/components/ui/dialog'
 import { toast } from '@renderer/components/ui/toast'
 import { SetButton, SettingSwitch } from '@renderer/features/settings/controls'
-import { useCloudOffHere } from '@renderer/features/settings/use-cloud-off-here'
+import { useMarketplaceCatalogOffHere } from '@renderer/features/settings/use-cloud-off-here'
 import {
   SettingsDialogBody,
   SettingsDialogContent,
@@ -62,6 +62,7 @@ import {
   useMcpToolChanges,
 } from './hooks'
 import { cleanItemCopy } from '@shared/marketplace-item'
+import { formatCatalogPublisher } from '@shared/marketplace-discover'
 import { InstalledStatePill } from './item-page-parts'
 import { VerifiedBadge } from './market-card'
 import { McpConnectionStage } from './mcp-connection-stage'
@@ -126,7 +127,7 @@ export function McpInstalledPage({
 }) {
   const { t } = useTranslation(['marketplace', 'common'])
   const scope = useHostScope()
-  const cloudOff = useCloudOffHere()
+  const catalogOff = useMarketplaceCatalogOffHere()
   const hostName = useHostName()
   const agentName = useAgentName()
   const allAgents = useChoosableAgents()
@@ -329,14 +330,14 @@ export function McpInstalledPage({
     if (checkingUpdates) return
     setCheckingUpdates(true)
     try {
-      await checkInstalledMcpUpdate({ scope, server, cloudOff })
+      await checkInstalledMcpUpdate({ scope, server, cloudOff: catalogOff })
     } finally {
       setCheckingUpdates(false)
     }
   }
 
   const inlineUpdateVersion =
-    !extraAction && kettuListingId && !cloudOff
+    !extraAction && kettuListingId && !catalogOff
       ? updateFor(communityStanding, server.version)
       : null
 
@@ -448,7 +449,8 @@ export function McpInstalledPage({
           ? t('marketplace:plugin.from.source')
           : t('marketplace:listing.manual')
 
-  const effectivePublisher = publisherLabel ?? listing.publisher
+  const effectivePublisher =
+    publisherLabel ?? (formatCatalogPublisher(listing.publisher, listing.id) || listing.publisher)
   const effectiveVerified = verified ?? listing.official
   const computerName = hostName(scope.hostId)
   const showProminentOAuth = hasOAuth && (Boolean(connectFlow) || connection?.state !== 'connected')

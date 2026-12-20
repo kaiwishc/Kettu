@@ -6,6 +6,7 @@ import {
   type RemoteDesktopQuality,
   type RemoteDesktopSettings,
 } from './remote-desktop'
+import { DEFAULT_CLI_SETTINGS, type CliAgentsSettings, type CliSettings } from './cli-agents'
 import { DEFAULT_EXTERNAL_MCP_SETTINGS, type ExternalMcpSettings } from './external-mcp'
 import { AUTOFIX_MAX_FAILURES } from './autofix'
 import { DEFAULT_BOT_GLOBAL_SETTINGS, type BotGlobalSettings } from './bots'
@@ -397,6 +398,8 @@ export interface SettingsFile {
       disabledTools?: string[]
     }
   }
+  /** Local CLI opt-in settings (independent of external MCP; off by default). */
+  cli: CliSettings
   // What the Marketplace installed that Kettu keeps and hands to agents; keys live apart.
   // disabledBuiltinSkills 记录用户主动关闭的内置 kettu-* 技能名，关闭后不注入 Agent。
   marketplace: { mcp: MarketServer[]; skills: MarketSkill[]; disabledBuiltinSkills?: string[] }
@@ -495,8 +498,9 @@ export interface SettingsFile {
   // Local/client customizable shortcut overrides and desktop global toggle-window shortcut (off by default).
   shortcuts: { overrides: CustomShortcutOverrides; toggleWindow: string }
   // Kettu's own services: the account, relay, push, sharing to Kettu and problem reports. Off is
-  // the self-hosted mode, in which no process of this computer reaches them.
-  cloud: { enabled: boolean }
+  // the self-hosted mode, in which no process of this computer reaches them unless
+  // `marketplaceCatalog` opts in to anonymous read-only reads of the public Marketplace catalog.
+  cloud: { enabled: boolean; marketplaceCatalog: boolean }
   onboarding: OnboardingState
 }
 
@@ -1174,6 +1178,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
     autoFixMaxFailures: AUTOFIX_MAX_FAILURES,
   },
   mcp: { kettu: { off: [], external: { ...DEFAULT_EXTERNAL_MCP_SETTINGS } } },
+  cli: { agents: { ...DEFAULT_CLI_SETTINGS.agents } },
   marketplace: { mcp: [], skills: [] },
   startModes: {},
   idleSessions: { release: 'auto', outOfView: 5, inView: 30, limit: null },
@@ -1234,7 +1239,7 @@ export const DEFAULT_SETTINGS: SettingsFile = {
   },
   remoteDesktop: { ...DEFAULT_REMOTE_DESKTOP_SETTINGS },
   shortcuts: { overrides: {}, toggleWindow: '' },
-  cloud: { enabled: true },
+  cloud: { enabled: true, marketplaceCatalog: false },
   onboarding: { done: false, step: 'welcome' },
 }
 
@@ -1313,6 +1318,9 @@ export interface SettingsPatch {
       disabledTools?: string[]
     }
   } // off / disabledGroups / disabledTools 按需替换，external 按字段合并，未传入的字段保留现有值
+  cli?: {
+    agents?: Partial<CliAgentsSettings>
+  }
   // Each list is replaced whole, then its edit is applied; an edit is for a client that must not
   // overwrite what another changed meanwhile.
   marketplace?: {
@@ -1398,6 +1406,7 @@ export interface HostSettings {
   agentProxies?: SettingsFile['agentProxies']
   git: SettingsFile['git']
   mcp: SettingsFile['mcp']
+  cli?: CliSettings
   marketplace: SettingsFile['marketplace']
   startModes: SettingsFile['startModes']
   idleSessions: SettingsFile['idleSessions']
@@ -1440,8 +1449,24 @@ export interface HostSettings {
   // Kettu's download service may be asked, as for the harness compatibility manifest: off in
   // Local mode and with GitHub only as the download source.
   downloadService: boolean
+  /**
+   * Whether the public read-only Kettu Marketplace catalog may be queried from this host
+   * (`cloud.enabled || cloud.marketplaceCatalog`). Defaults to true when omitted.
+   */
+  marketplaceCatalog?: boolean
   /** Automatically apply low-risk Marketplace extension updates; defaults to true when omitted. */
   autoUpdateSafeExtensions?: boolean
+}
+
+/**
+ * Whether this computer may read the public Kettu Marketplace catalog: always when Kettu cloud
+ * is on, or in Local mode when the user turned on the anonymous read-only catalog switch.
+ */
+export function marketplaceCatalogEnabled(
+  cloud: Partial<SettingsFile['cloud']> | undefined,
+): boolean {
+  if (!cloud) return true
+  return cloud.enabled !== false || cloud.marketplaceCatalog === true
 }
 
 /** Whether Kettu injects its managed permission modes into interactive Pi sessions (off by default). */

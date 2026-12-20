@@ -80,6 +80,7 @@ import { base64Size, fileBaseName } from '../../replayed-content'
 import {
   addEntry,
   addTokenTotals,
+  findMessageEntryId,
   findToolEntryId,
   isStopReason,
   mergeConfig,
@@ -87,7 +88,13 @@ import {
 } from '../../session-updates'
 import { AcpMetrics } from '../acp-metrics'
 import type { Platform } from '@shared/platform'
-import { HELD_MODE, mergePreservedConfig, offersFullAccess, SESSION_FLAG_META } from '../agy-access'
+import {
+  HELD_MODE,
+  mergePreservedConfig,
+  offersFullAccess,
+  ROUTER_CAPABILITIES_NOTIFICATION,
+  SESSION_FLAG_META,
+} from '../agy-access'
 import {
   agyModelOptionOf,
   hasEmptyAgyModelTable,
@@ -121,6 +128,7 @@ import {
 } from '../agy-media-budget'
 import { agyStore, agyStoreFile, agyStoreFileInGeminiDir } from '../agy-subagents'
 import { AgyStreamRetryWatcher, type ModelRetryEffect } from '../agy-stream-retry'
+import { AgySystemMessageStripper, stripAgySystemMessage } from '../agy-system-message'
 import { addModels } from '../agy-steering'
 import {
   AGY_APP_DATA_DIR_FLAG,
@@ -501,6 +509,26 @@ function toV2ElicitationResponse(answer: {
   return { action: 'cancel' as const }
 }
 
+function isV2AgentMessageBoundary(update: SessionUpdate): boolean {
+  return (
+    SessionUpdate.isUserMessageChunk(update) ||
+    SessionUpdate.isUserMessage(update) ||
+    SessionUpdate.isAgentMessageChunk(update) ||
+    SessionUpdate.isToolCallUpdate(update) ||
+    SessionUpdate.isToolCallContentChunk(update) ||
+    SessionUpdate.isTerminalUpdate(update) ||
+    SessionUpdate.isTerminalOutputChunk(update) ||
+    SessionUpdate.isPlanUpdate(update) ||
+    SessionUpdate.isPlanRemoved(update) ||
+    SessionUpdate.isNotice(update) ||
+    SessionUpdate.isCompactionUpdate(update) ||
+    SessionUpdate.isCompactionSummaryChunk(update) ||
+    SessionUpdate.isSessionMessage(update) ||
+    SessionUpdate.isSessionMessageChunk(update) ||
+    SessionUpdate.isSubagentUpdate(update)
+  )
+}
+
 interface V2HiddenCollector {
   onUpdate: (update: SessionUpdate) => void
   hadDenial: boolean
@@ -539,12 +567,22 @@ export class AcpV2Connection implements AgentConnection {
   private readonly agySkillCwds = new Map<string, string>()
   /** Skill names discovered on disk per agy working directory, to tag skills as stackable. */
   private readonly agySkillNames = new Map<string, ReadonlySet<string>>()
+  /** In-flight disk skill scans per agy working directory, to avoid duplicate concurrent scans. */
+  private readonly agySkillScans = new Map<string, Promise<void>>()
   /** Latest raw commands received per agy session, re-mapped once disk skill scan finishes. */
-  private readonly agyRawCommands = new Map<string, readonly AvailableCommand[]>()
+  private readonly agyRawCommands = new Map<
+    string,
+    { commands: readonly AvailableCommand[]; skills: ReadonlySet<string> | undefined }
+  >()
   /** Per-session subprocess identity injected by session-router (`sh.kettu/session-process`). */
   private readonly sessionProcesses = new Map<string, ProcessId>()
   /** Watches active agy prompts' acp-server logs for upstream stream timeout/retry events. */
   private agyStreamRetry: AgyStreamRetryWatcher | null = null
+  /** Per-session streaming strippers for leaked upstream Antigravity `<SYSTEM_MESSAGE>` blocks. */
+  private readonly agySystemStrippers = new Map<
+    string,
+    { stripper: AgySystemMessageStripper; messageId: string | null }
+  >()
   /** CodeBuddy sessions whose reported initial model has not yet been sent back explicitly. */
   private readonly codebuddyUnsyncedModels = new Map<string, CodebuddyInitialModel>()
   /** CodeBuddy sessions whose runtime model has already been explicitly synced in this attachment. */
@@ -561,6 +599,11 @@ export class AcpV2Connection implements AgentConnection {
   private readonly modeOptionIds = new Map<string, string>()
   private codebuddyNoPersist = false
   private agyAppDataDirRouting = false
+  private initCapabilities: Pick<
+    AgentInit['capabilities'],
+    'closeSession' | 'deleteSession'
+  > | null = null
+  private routerCapabilitiesMeta: Record<string, unknown> | null = null
   readonly offersFullAccess?: () => boolean
   /** Mounted only on Antigravity connections: rewinds via native per-turn `session/fork`. */
   readonly canForkRewind?: (sessionId: string, cwd: string) => Promise<boolean>
@@ -833,6 +876,11 @@ export class AcpV2Connection implements AgentConnection {
         (params: unknown) => params,
         (ctx) => this.countGooseCall(ctx.params),
       )
+      .onNotification(
+        ROUTER_CAPABILITIES_NOTIFICATION,
+        (params: unknown) => params,
+        (ctx) => this.applyRouterCapabilities(ctx.params),
+      )
       .onNotification('*', (ctx) => {
         if (!ctx.method.startsWith('$/')) hooks.ignored(null, `notification ${ctx.method}`)
       })
@@ -844,6 +892,7 @@ export class AcpV2Connection implements AgentConnection {
     void this.connection.closed.then(() => {
       this.agyStreamRetry?.stop()
       this.rejectAllActivePrompts()
+      this.agySystemStrippers.clear()
     })
   }
 
@@ -1006,14 +1055,18 @@ export class AcpV2Connection implements AgentConnection {
         run.agyTurnNotice = null
       }
     }
+    const skills = this.agySkillsFor(sessionId)
     if (this.agy && SessionUpdate.isAvailableCommandsUpdate(effectiveUpdate)) {
-      this.agyRawCommands.set(sessionId, effectiveUpdate.availableCommands)
+      this.agyRawCommands.set(sessionId, {
+        commands: effectiveUpdate.availableCommands,
+        skills,
+      })
     }
     const mapped = mapV2SessionUpdate(effectiveUpdate, context, {
       sessionId,
       terminals: this.terminals,
       echoedUserMessages: run.echoedUserMessages,
-      skills: this.agySkillsFor(sessionId),
+      ...(skills ? { skills } : {}),
     })
     if (
       this.agy &&
@@ -1073,9 +1126,149 @@ export class AcpV2Connection implements AgentConnection {
     return run
   }
 
+  private agySystemStripperOf(sessionId: string): {
+    stripper: AgySystemMessageStripper
+    messageId: string | null
+  } {
+    let state = this.agySystemStrippers.get(sessionId)
+    if (!state) {
+      state = { stripper: new AgySystemMessageStripper(), messageId: null }
+      this.agySystemStrippers.set(sessionId, state)
+    }
+    return state
+  }
+
+  private emitStrippedAgyText(
+    sessionId: string,
+    target: SessionTarget,
+    text: string,
+    messageId: string | null,
+  ): void {
+    if (text === '') return
+    const run = this.runOf(sessionId)
+    const baseContext = target.context()
+    const context =
+      baseContext.platform !== undefined || this.hooks.platform === undefined
+        ? baseContext
+        : { ...baseContext, platform: this.hooks.platform }
+    const chunk: SessionUpdate = {
+      sessionUpdate: 'agent_message_chunk',
+      messageId: messageId ?? '',
+      content: { type: 'text', text },
+    }
+    const out = mapV2SessionUpdate(chunk, context, {
+      sessionId,
+      terminals: this.terminals,
+      echoedUserMessages: run.echoedUserMessages,
+    })
+    if (out.patches.length > 0 || out.effects.length > 0) target.apply(out)
+  }
+
+  private flushAgySystemBoundary(sessionId: string, target: SessionTarget | undefined): void {
+    if (!this.agy) return
+    const state = this.agySystemStrippers.get(sessionId)
+    if (!state) return
+    const messageId = state.messageId
+    const text = state.stripper.flushBoundary()
+    state.messageId = null
+    if (text !== '' && target) this.emitStrippedAgyText(sessionId, target, text, messageId)
+  }
+
+  private finishAgySystem(
+    sessionId: string,
+    target: SessionTarget | undefined,
+    mode: 'end' | 'abort' | 'replay',
+  ): void {
+    if (!this.agy) return
+    const state = this.agySystemStrippers.get(sessionId)
+    if (!state) return
+    const messageId = state.messageId
+    const text = state.stripper.finish(mode)
+    state.messageId = null
+    if (text !== '' && target) this.emitStrippedAgyText(sessionId, target, text, messageId)
+  }
+
+  private deliverToTarget(
+    sessionId: string,
+    update: SessionUpdate,
+    target: SessionTarget,
+    run: SessionRunState,
+  ): void {
+    let effectiveUpdate: SessionUpdate = update
+    if (this.agy) {
+      if (SessionUpdate.isAgentMessageChunk(update) && ContentBlock.isText(update.content)) {
+        if (parseAgyInlineWarning(update.content.text) !== null) {
+          this.flushAgySystemBoundary(sessionId, target)
+        } else {
+          const state = this.agySystemStripperOf(sessionId)
+          if (state.messageId !== null && state.messageId !== update.messageId) {
+            this.flushAgySystemBoundary(sessionId, target)
+          }
+          state.messageId = update.messageId
+          const clean = state.stripper.push(update.content.text)
+          if (!target.context().replaying && update.content.text !== '') {
+            run.agyTurnNotice = null
+          }
+          if (clean === '') return
+          effectiveUpdate = {
+            ...update,
+            content: { ...update.content, text: clean },
+          }
+        }
+      } else if (SessionUpdate.isAgentMessage(update)) {
+        const existingState = this.agySystemStrippers.get(sessionId)
+        if (existingState) {
+          if (existingState.messageId !== null && existingState.messageId !== update.messageId) {
+            this.flushAgySystemBoundary(sessionId, target)
+          } else if (update.content !== undefined) {
+            existingState.stripper.reset()
+            existingState.messageId = null
+          } else {
+            this.flushAgySystemBoundary(sessionId, target)
+          }
+        }
+        if (update.content !== undefined && update.content !== null) {
+          const state = this.agySystemStripperOf(sessionId)
+          state.stripper.reset()
+          state.messageId = update.messageId
+          let hasNonText = false
+          let hasText = false
+          let emittedAnyText = false
+          const blocks: ContentBlock[] = []
+          for (const block of update.content) {
+            if (ContentBlock.isText(block)) {
+              hasText = true
+              const clean = state.stripper.push(block.text)
+              if (clean !== '') {
+                emittedAnyText = true
+                blocks.push({ ...block, text: clean })
+              }
+            } else {
+              hasNonText = true
+              blocks.push(block)
+            }
+          }
+          if (hasText && !hasNonText && !emittedAnyText) {
+            const existingId = findMessageEntryId(target.context(), 'agent', update.messageId)
+            if (!existingId) {
+              if (!target.context().replaying) run.agyTurnNotice = null
+              return
+            }
+          }
+          effectiveUpdate = { ...update, content: blocks }
+        }
+      } else if (isV2AgentMessageBoundary(update)) {
+        this.flushAgySystemBoundary(sessionId, target)
+      }
+    }
+    const out = this.mapUpdate(sessionId, effectiveUpdate, target, run)
+    if (out.patches.length > 0 || out.effects.length > 0) target.apply(out)
+  }
+
   private rejectAllActivePrompts(): void {
     const closedError = new AgentRequestError('closed', 'The agent connection closed')
     for (const [sessionId, run] of this.runs) {
+      this.finishAgySystem(sessionId, this.targets.get(sessionId), 'abort')
       const pending = run.pendingPrompt
       if (pending) {
         run.pendingPrompt = null
@@ -1155,6 +1348,7 @@ export class AcpV2Connection implements AgentConnection {
       this.subagentParents.set(update.sessionId, sessionId)
     } else if (SessionUpdate.isReplayComplete(update)) {
       if (run.replay) run.replay.sawComplete = true
+      this.finishAgySystem(sessionId, this.targets.get(sessionId), 'replay')
       return
     } else if (SessionUpdate.isStateUpdate(update)) {
       if (!this.isReplayInProgress(sessionId, run)) {
@@ -1172,8 +1366,7 @@ export class AcpV2Connection implements AgentConnection {
     const target = this.targets.get(sessionId)
     if (target) {
       const replaying = target.context().replaying
-      const out = this.mapUpdate(sessionId, update, target, run)
-      if (out.patches.length > 0 || out.effects.length > 0) target.apply(out)
+      this.deliverToTarget(sessionId, update, target, run)
       if (!replaying) {
         if (
           SessionUpdate.isAgentMessageChunk(update) ||
@@ -1254,7 +1447,12 @@ export class AcpV2Connection implements AgentConnection {
     }
 
     // Subagent child sessions have their own foreground state; never drive a parent's prompt.
-    if (this.subagentParents.has(sessionId)) return
+    if (this.subagentParents.has(sessionId)) {
+      if (StateUpdate.isIdle(update)) {
+        this.finishAgySystem(sessionId, this.targets.get(sessionId), 'replay')
+      }
+      return
+    }
 
     if (nextState === 'running' || nextState === 'requires_action') {
       if (run.activePrompt) {
@@ -1333,6 +1531,7 @@ export class AcpV2Connection implements AgentConnection {
     if (run) run.agyTurnNotice = null
 
     if (IdleStateUpdate.isError(update)) {
+      this.finishAgySystem(sessionId, this.targets.get(sessionId), 'abort')
       const err = update.error
       const message = err?.message ?? t('notice.turnFailed')
       const code = typeof err?.code === 'number' ? err.code : null
@@ -1346,6 +1545,7 @@ export class AcpV2Connection implements AgentConnection {
     const models: ModelTokens[] = mapModelUsage(update._meta)
     const stopReason = isStopReason(update.stopReason) ? update.stopReason : 'end_turn'
     if (stopReason === 'end_turn' && trailingNotice) {
+      this.finishAgySystem(sessionId, this.targets.get(sessionId), 'abort')
       return {
         kind: 'error',
         error: new AgentRequestError(
@@ -1357,6 +1557,11 @@ export class AcpV2Connection implements AgentConnection {
         ),
       }
     }
+    this.finishAgySystem(
+      sessionId,
+      this.targets.get(sessionId),
+      stopReason === 'end_turn' ? 'end' : 'abort',
+    )
     const finalTokens = (this.goose ? called : null) ?? tokens
     this.acpMetrics.onPromptEnd(sessionId, stopReason, finalTokens)
     return {
@@ -1448,8 +1653,7 @@ export class AcpV2Connection implements AgentConnection {
     this.cancelTraces.delete(sessionId)
     this.acpMetrics.forget(sessionId)
     for (const update of early.updates) {
-      const out = this.mapUpdate(sessionId, update, target, run)
-      if (out.patches.length > 0 || out.effects.length > 0) target.apply(out)
+      this.deliverToTarget(sessionId, update, target, run)
     }
   }
 
@@ -1461,6 +1665,7 @@ export class AcpV2Connection implements AgentConnection {
     this.cancelTraces.delete(sessionId)
     this.acpMetrics.forget(sessionId)
     this.agyStreamRetry?.forget(sessionId)
+    this.agySystemStrippers.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
     this.agySkillCwds.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
@@ -1507,8 +1712,10 @@ export class AcpV2Connection implements AgentConnection {
     this.sessionProcesses.clear()
     this.agySkillCwds.clear()
     this.agySkillNames.clear()
+    this.agySkillScans.clear()
     this.agyRawCommands.clear()
     this.agyStreamRetry?.stop()
+    this.agySystemStrippers.clear()
     this.codebuddyUnsyncedModels.clear()
     this.codebuddySyncedModels.clear()
     this.codebuddySyncInFlight.clear()
@@ -1577,12 +1784,15 @@ export class AcpV2Connection implements AgentConnection {
 
   private agyHomeDir(): string | null {
     const platform = this.hooks.platform ?? (process.platform as Platform)
-    return (
-      this.hooks.home ??
-      (this.hooks.env
-        ? (getEnv(this.hooks.env, platform === 'win32' ? 'USERPROFILE' : 'HOME', platform) ?? null)
-        : null)
-    )
+    const explicit = this.hooks.home?.trim()
+    if (explicit) return explicit
+    if (!this.hooks.env) return null
+    if (platform === 'win32') {
+      const profile = getEnv(this.hooks.env, 'USERPROFILE', platform)?.trim()
+      if (profile) return profile
+    }
+    const envHome = getEnv(this.hooks.env, 'HOME', platform)?.trim()
+    return envHome || null
   }
 
   private hasConcurrentAgySession(sessionId: string, pid: number): boolean {
@@ -1770,17 +1980,29 @@ export class AcpV2Connection implements AgentConnection {
     }
     this.version = result.version
     this.canCloseSession = result.capabilities.closeSession
-    this.fullAccess = this.agy && offersFullAccess(result.version, init._meta)
-    this.codebuddyNoPersist =
-      this.codebuddy && offersSessionFlag(init._meta, CODEBUDDY_NO_PERSIST_FLAG)
-    this.agyAppDataDirRouting = this.agy && offersSessionArg(init._meta, AGY_APP_DATA_DIR_FLAG)
-    this.removal = hiddenRemoval(
-      this.hooks.agentId,
-      result.capabilities,
-      result.version,
-      init._meta,
-    )
+    this.initCapabilities = {
+      closeSession: result.capabilities.closeSession,
+      deleteSession: result.capabilities.deleteSession,
+    }
+    this.applyRouterFlags(this.routerCapabilitiesMeta ?? init._meta)
     return result
+  }
+
+  private applyRouterCapabilities(params: unknown): void {
+    if (typeof params !== 'object' || params === null || Array.isArray(params)) return
+    const meta = params as Record<string, unknown>
+    this.routerCapabilitiesMeta = meta
+    if (this.initCapabilities === null) return
+    this.applyRouterFlags(meta)
+  }
+
+  private applyRouterFlags(meta: unknown): void {
+    this.fullAccess = this.agy && offersFullAccess(this.version, meta)
+    this.codebuddyNoPersist = this.codebuddy && offersSessionFlag(meta, CODEBUDDY_NO_PERSIST_FLAG)
+    this.agyAppDataDirRouting = this.agy && offersSessionArg(meta, AGY_APP_DATA_DIR_FLAG)
+    if (this.initCapabilities !== null) {
+      this.removal = hiddenRemoval(this.hooks.agentId, this.initCapabilities, this.version, meta)
+    }
   }
 
   /** 构造 Antigravity 旧版 CLI 不支持原生 `session/fork` 的降级提示错误。 */
@@ -2128,20 +2350,31 @@ export class AcpV2Connection implements AgentConnection {
     return { additionalDirectories: [...options.additionalDirectories] }
   }
 
+  private agySkillCwdOf(sessionId: string): string | undefined {
+    let id: string | undefined = sessionId
+    const seen = new Set<string>()
+    while (id && !seen.has(id)) {
+      seen.add(id)
+      const cwd = this.agySkillCwds.get(id) ?? this.hiddenCwds.get(id)
+      if (cwd !== undefined) return cwd
+      id = this.subagentParents.get(id)
+    }
+    return undefined
+  }
+
   private agySkillsFor(sessionId: string): ReadonlySet<string> | undefined {
     if (!this.agy) return undefined
-    const cwd = this.agySkillCwds.get(this.rootOf(sessionId))
+    const cwd = this.agySkillCwdOf(sessionId)
     return cwd ? this.agySkillNames.get(cwd) : undefined
   }
 
-  private retagAgyCommands(cwd: string, names: ReadonlySet<string>, onlyRoot?: string): void {
+  private retagAgyCommands(cwd: string, names: ReadonlySet<string>): void {
     if (names.size === 0 || this.isClosed) return
-    for (const [id, raw] of this.agyRawCommands) {
-      if (raw.length === 0) continue
-      const root = this.rootOf(id)
-      if (onlyRoot !== undefined && root !== onlyRoot) continue
-      if (this.agySkillCwds.get(root) !== cwd) continue
-      this.applySetupCommands(id, mapV2Commands(raw, names))
+    for (const [id, entry] of this.agyRawCommands) {
+      if (entry.commands.length === 0 || entry.skills === names) continue
+      if (this.agySkillCwdOf(id) !== cwd) continue
+      entry.skills = names
+      this.applySetupCommands(id, mapV2Commands(entry.commands, names))
     }
   }
 
@@ -2153,11 +2386,11 @@ export class AcpV2Connection implements AgentConnection {
     if (cached) {
       this.agySkillNames.delete(cwd)
       this.agySkillNames.set(cwd, cached)
-      this.retagAgyCommands(cwd, cached, sessionId)
       return
     }
-    const home = this.agyHomeDir() || os.homedir()
-    void scanAgySkillsOnDisk(cwd, home)
+    if (this.agySkillScans.has(cwd)) return
+    const home = this.agyHomeDir() ?? os.homedir()
+    const scan = scanAgySkillsOnDisk(cwd, home, this.hooks.agyGeminiDir)
       .then((entries) => {
         if (this.isClosed) return
         const names = new Set(entries.map((entry) => entry.name))
@@ -2169,23 +2402,25 @@ export class AcpV2Connection implements AgentConnection {
         this.retagAgyCommands(cwd, names)
       })
       .catch(() => {})
+      .finally(() => {
+        if (this.agySkillScans.get(cwd) === scan) this.agySkillScans.delete(cwd)
+      })
+    this.agySkillScans.set(cwd, scan)
   }
 
   private recordAndApplySetupCommands(
     sessionId: string,
     availableCommands: readonly AvailableCommand[] | null | undefined,
   ): void {
+    const skills = this.agySkillsFor(sessionId)
     if (this.agy) {
       if (availableCommands && availableCommands.length > 0) {
-        this.agyRawCommands.set(sessionId, availableCommands)
+        this.agyRawCommands.set(sessionId, { commands: availableCommands, skills })
       } else {
         this.agyRawCommands.delete(sessionId)
       }
     }
-    this.applySetupCommands(
-      sessionId,
-      mapV2Commands(availableCommands, this.agySkillsFor(sessionId)),
-    )
+    this.applySetupCommands(sessionId, mapV2Commands(availableCommands, skills))
   }
 
   private applySetupCommands(sessionId: string, commands: SlashCommand[]): void {
@@ -2328,6 +2563,7 @@ export class AcpV2Connection implements AgentConnection {
         ),
       )
     } finally {
+      this.finishAgySystem(sessionId, this.targets.get(sessionId), 'replay')
       const replay = run.replay
       run.replay = null
       if (replay?.expected && !replay.sawComplete && !this.isClosed) {
@@ -2616,6 +2852,7 @@ export class AcpV2Connection implements AgentConnection {
     this.hiddenCwds.delete(sessionId)
     this.acpMetrics.forget(sessionId)
     this.agyStreamRetry?.forget(sessionId)
+    this.agySystemStrippers.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
     this.agySkillCwds.delete(sessionId)
     this.agyRawCommands.delete(sessionId)
@@ -2787,6 +3024,12 @@ export class AcpV2Connection implements AgentConnection {
         patches: [],
         effects: [{ kind: 'agentTurn', phase: 'joined' }],
       })
+    } else if (this.agy) {
+      const state = this.agySystemStrippers.get(sessionId)
+      if (state) {
+        state.stripper.reset()
+        state.messageId = null
+      }
     }
 
     const promptStartedAt = Date.now()
@@ -2831,6 +3074,7 @@ export class AcpV2Connection implements AgentConnection {
         }
       }
     } catch (error) {
+      this.finishAgySystem(sessionId, this.targets.get(sessionId), 'abort')
       if (run.activePrompt === active) run.activePrompt = null
       run.agyTurnNotice = null
       this.agyStreamRetry?.onPromptEnd(sessionId)
@@ -2946,7 +3190,10 @@ export class AcpV2Connection implements AgentConnection {
     }
     const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
     return {
-      texts: order.map((id) => byId.get(id) ?? ''),
+      texts: order.map((id) => {
+        const raw = byId.get(id) ?? ''
+        return this.agy ? stripAgySystemMessage(raw) : raw
+      }),
       tokens: totalTokens,
       model: totalModels[0]?.model ?? null,
       models: totalModels,
@@ -2963,6 +3210,7 @@ export class AcpV2Connection implements AgentConnection {
     if (!run || (!run.activePrompt && run.state !== 'running' && run.state !== 'requires_action')) {
       return 'promptRequired'
     }
+    this.flushAgySystemBoundary(sessionId, this.targets.get(sessionId))
     const response = await this.call(() =>
       this.connection.agent.request(methods.agent.session.prompt, {
         sessionId,
@@ -3003,6 +3251,7 @@ export class AcpV2Connection implements AgentConnection {
   async cancel(sessionId: string): Promise<void> {
     const collector = this.collectors.get(sessionId)
     if (collector) collector.cancelled = true
+    this.finishAgySystem(sessionId, this.targets.get(sessionId), 'abort')
     const run = this.runs.get(sessionId)
     if (run?.pendingPrompt) {
       run.pendingPrompt.cancel()

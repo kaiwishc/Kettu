@@ -207,6 +207,9 @@ export interface ProviderPreset {
   /** Short one-line description (shown on partner cards or catalog hints). */
   description?: string
   zhDescription?: string
+  /** Optional tooltip hint explaining the preset's API domain (shown beside the address). */
+  endpointHint?: string
+  zhEndpointHint?: string
   currency?: string
   /** Console or API key creation page hint for onboarding. */
   keyUrl?: string
@@ -631,6 +634,60 @@ export function isLocalEndpoints(endpoints: ProviderEndpoints): boolean {
     (url): url is string => typeof url === 'string' && url.trim().length > 0,
   )
   return urls.length > 0 && urls.every(isLoopbackUrl)
+}
+
+const PROTOCOL_ENDPOINT_SUFFIX_RE = /\/(?:messages|chat\/completions|responses|models)$/i
+const ANTHROPIC_V1_ENDPOINT_SUFFIX_RE = /\/v1\/(?:messages|chat\/completions|responses|models)$/i
+const GEMINI_MODEL_ACTION_SUFFIX_RE = /\/models\/[^/]+:(?:stream)?generatecontent$/i
+
+/**
+ * Strips mistakenly pasted trailing API operation paths (such as `/messages`, `/chat/completions`,
+ * `/responses`, `/models`, or Gemini `:generateContent`) from a per-protocol endpoint base URL
+ * while preserving query strings, hashes, and intentional version/prefix segments.
+ */
+export function normalizeProtocolEndpointUrl(rawUrl: string, protocol: ProviderProtocol): string {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return trimmed
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return trimmed
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return trimmed
+
+  const cleanPath = parsed.pathname.replace(/\/+$/, '')
+  let nextPath = cleanPath
+  if (protocol === 'gemini') {
+    nextPath = nextPath.replace(GEMINI_MODEL_ACTION_SUFFIX_RE, '').replace(/\/models$/i, '')
+  } else if (protocol === 'anthropic') {
+    nextPath = nextPath
+      .replace(ANTHROPIC_V1_ENDPOINT_SUFFIX_RE, '')
+      .replace(PROTOCOL_ENDPOINT_SUFFIX_RE, '')
+  } else {
+    nextPath = nextPath.replace(PROTOCOL_ENDPOINT_SUFFIX_RE, '')
+  }
+  nextPath = nextPath.replace(/\/+$/, '')
+
+  const normalizedPath = nextPath && !nextPath.startsWith('/') ? `/${nextPath}` : nextPath
+  const auth =
+    parsed.username || parsed.password
+      ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@`
+      : ''
+  return `${parsed.protocol}//${auth}${parsed.host}${normalizedPath}${parsed.search}${parsed.hash}`
+}
+
+/** Normalizes every configured protocol URL in an endpoint map. */
+export function normalizeProviderEndpoints(endpoints: ProviderEndpoints): ProviderEndpoints {
+  const out: ProviderEndpoints = {}
+  for (const protocol of PROVIDER_PROTOCOLS) {
+    const raw = endpoints[protocol]
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    out[protocol] = normalizeProtocolEndpointUrl(trimmed, protocol)
+  }
+  return out
 }
 
 /**

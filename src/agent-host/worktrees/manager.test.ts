@@ -468,3 +468,140 @@ describe('WorktreeManager subdirectory single-repo targets (#7676)', () => {
     ])
   })
 })
+
+describe('WorktreeManager.createDefault explicit deep repositories (#7852)', () => {
+  it('delegates explicit repositories and ignoreRepositories to git.create even when shallow discovery is empty', async () => {
+    const createRequests: Array<{
+      projectPath: string
+      projectRoot?: string
+      repositories?: string[]
+      projectRepositories?: string[]
+      ignoreRepositories?: string[]
+    }> = []
+    let defaultBaseCalls = 0
+
+    const manager = new WorktreeManager({
+      git: makeGitStub({
+        defaultBase: async () => {
+          defaultBaseCalls += 1
+          return null
+        },
+        create: async (request) => {
+          createRequests.push({
+            projectPath: request.projectPath,
+            projectRoot: request.projectRoot,
+            repositories: request.repositories,
+            projectRepositories: request.projectRepositories,
+            ignoreRepositories: request.ignoreRepositories,
+          })
+          return makeRecord({
+            path: '/work/ws-worktrees/ws-deep',
+            repositories: [
+              {
+                repo: '/work/ws/workspaces/group-a/repos/repo-a',
+                path: '/work/ws-worktrees/ws-deep/workspaces/group-a/repos/repo-a',
+                base: 'main',
+                baseOid: '0123456789abcdef',
+              },
+            ],
+          })
+        },
+      }),
+      platform: PLATFORM,
+      settings: () => ({
+        branchTemplate: 'kettu/{slug}',
+        copy: [],
+        setup: null,
+        waitForSetup: false,
+      }),
+      root: () => null,
+      projectRepositories: async (target) => {
+        if (target === '/work/ws') {
+          return {
+            projectRoot: '/work/ws',
+            repositories: [],
+            ignoreRepositories: ['workspaces/group-a/repos/ignored'],
+          }
+        }
+        return null
+      },
+      env: async () => ({}),
+      log: () => undefined,
+    })
+
+    // Without explicit repositories, a plain project with empty shallow discovery still returns null.
+    expect(await manager.createDefault('/work/ws', { text: 'plain workspace' })).toBeNull()
+    expect(createRequests).toHaveLength(0)
+
+    // With explicit repositories, createDefault delegates to git.create with ignoreRepositories.
+    const record = await manager.createDefault('/work/ws', {
+      text: 'deep repo task',
+      repositories: ['workspaces/group-a/repos/repo-a'],
+    })
+    expect(record).not.toBeNull()
+    expect(createRequests).toEqual([
+      {
+        projectPath: '/work/ws',
+        projectRoot: '/work/ws',
+        repositories: ['workspaces/group-a/repos/repo-a'],
+        projectRepositories: [],
+        ignoreRepositories: ['workspaces/group-a/repos/ignored'],
+      },
+    ])
+
+    // Unregistered folder (projectRepositories returns null) with explicit repositories also delegates.
+    const extraRecord = await manager.createDefault('/work/extra-folder', {
+      text: 'extra folder deep repo',
+      repositories: ['a/b/c/repo'],
+    })
+    expect(extraRecord).not.toBeNull()
+    expect(defaultBaseCalls).toBe(0)
+    expect(createRequests[1]).toEqual({
+      projectPath: '/work/extra-folder',
+      projectRoot: undefined,
+      repositories: ['a/b/c/repo'],
+      projectRepositories: undefined,
+      ignoreRepositories: undefined,
+    })
+  })
+
+  it('forwards explicit base from createDefault and bypasses the non-Git null shortcut (#7492)', async () => {
+    const receivedBases: Array<string | undefined> = []
+    let defaultBaseCalls = 0
+    const manager = new WorktreeManager({
+      git: makeGitStub({
+        defaultBase: async () => {
+          defaultBaseCalls += 1
+          return null
+        },
+        create: async (request) => {
+          receivedBases.push(request.base)
+          return makeRecord({ base: request.base ?? 'dev' })
+        },
+      }),
+      platform: PLATFORM,
+      settings: () => ({
+        branchTemplate: 'kettu/{slug}',
+        copy: [],
+        setup: null,
+        waitForSetup: false,
+      }),
+      root: () => null,
+      env: async () => ({}),
+      log: () => undefined,
+    })
+
+    // Without explicit base, a non-Git folder returns null.
+    expect(await manager.createDefault('/work/plain', { text: 'no base' })).toBeNull()
+    expect(defaultBaseCalls).toBe(1)
+
+    // With explicit base, createDefault delegates directly so git.create validates it.
+    const record = await manager.createDefault('/work/repo', {
+      text: 'explicit base',
+      base: 'release/v1',
+    })
+    expect(record?.base).toBe('release/v1')
+    expect(receivedBases).toEqual(['release/v1'])
+    expect(defaultBaseCalls).toBe(1)
+  })
+})

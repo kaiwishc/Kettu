@@ -17,6 +17,7 @@ import { countHostWorkingSessions, type BotWorkVisibility } from '@shared/bots'
 import {
   ACTIVE_DISPATCH_STATUSES,
   resolveToolAgentStatus,
+  toHostTargetProject,
   type HostBridgeAnswer,
   type HostBridgeCall,
   type HostBridgeCreateSessionParams,
@@ -36,10 +37,13 @@ import {
 import type { WorkflowPermissionMode } from '@shared/permission-modes'
 import type { Platform } from '@shared/platform'
 import { formatPortErrorMessage, type PortErrorCode } from '@shared/port-rpc'
+import type { SessionEndedFailure, SessionFailureReason } from '@shared/session-failure'
 import type { FromBot, FromSession, SessionStatus, StopReason, UserContent } from '@shared/thread'
 import { HostError, invalidParams } from './errors'
 import { isAbsolutePath, samePath } from './paths'
+import { classifyRemoteSessionFailure } from './session-failure'
 import { isRanked, normalizeModeAlias } from './started-mode'
+import type { CliSessionEvent } from './cli-agents'
 import { writeFileAtomic, type LogFn } from './storage'
 
 const LEDGER_VERSION = 1
@@ -92,6 +96,8 @@ export interface SessionDispatcherDeps {
   hostId(): string
   hostName(): string
   projects(): readonly Project[]
+  /** Optional scanned project list (ensures local multi-repo discovery before first list_targets). */
+  projectsScanned?(): Promise<readonly Project[]>
   agents(): readonly AgentStatus[]
   localWorkingSessions(): number
   agentOptions?(agentId: AgentId): AgentOptions | null
@@ -113,6 +119,8 @@ export interface SessionDispatcherDeps {
     targetAgentName: string
     stopReason: StopReason | null
     round: number
+    failureReason?: SessionFailureReason
+    retryAt?: number
   }): Promise<void>
   /** Creates a local session, for a manual delegation to another local project. */
   createLocalSession(params: {
@@ -201,7 +209,28 @@ export class SessionDispatcher {
   private remoteTargetsCache: HostBridgeTarget[] = []
   private loaded = false
   private eventsNeeded = false
+  private readonly sessionEventListeners = new Set<(event: CliSessionEvent) => void>()
   private saveChain: Promise<void> = Promise.resolve()
+
+  /** Subscribes to live remote session/host updates (keeps bridge event forwarding active). */
+  subscribeSessionEvents(listener: (event: CliSessionEvent) => void): () => void {
+    this.sessionEventListeners.add(listener)
+    this.syncEventsNeeded()
+    return () => {
+      this.sessionEventListeners.delete(listener)
+      this.syncEventsNeeded()
+    }
+  }
+
+  private emitSessionEvent(event: CliSessionEvent): void {
+    for (const listener of [...this.sessionEventListeners]) {
+      try {
+        listener(event)
+      } catch {
+        // Isolate subscriber failures from dispatcher state updates.
+      }
+    }
+  }
 
   private summaryCacheKey(hostId: string, sessionId: string): string {
     return `${hostId}\0${sessionId}`
@@ -400,10 +429,12 @@ export class SessionDispatcher {
 
   /** The local host and every paired host; pairing grants access, so nothing is hidden. */
   async listTargets(): Promise<HostBridgeTarget[]> {
-    const localProjects = this.deps
-      .projects()
+    const rawLocalProjects = this.deps.projectsScanned
+      ? await this.deps.projectsScanned()
+      : this.deps.projects()
+    const localProjects = rawLocalProjects
       .filter((project) => !project.missing && !project.archivedAt)
-      .map((project) => ({ path: project.path, name: project.name }))
+      .map((project) => toHostTargetProject(project, this.deps.platform))
     const localAgents: HostTargetAgent[] = this.deps.agents().flatMap((agent) => {
       const status = localAgentStatus(agent)
       if (!status) return []
@@ -649,6 +680,9 @@ export class SessionDispatcher {
     role?: string
     worktree?: boolean
     repositories?: string[]
+    baseBranch?: string
+    /** Start an independent top-level session with no `remoteStartedBy` link or dispatch tracking. */
+    detach?: boolean
     report: boolean
   }): Promise<{ summary: SessionSummary; delegationId: string }> {
     await this.load()
@@ -658,6 +692,8 @@ export class SessionDispatcher {
     if (!params.targetHost.online) {
       throw new HostError('unavailable', `Host "${params.targetHost.name}" is offline.`)
     }
+    const detached = params.detach === true
+    const report = detached ? false : params.report
     const localHostId = this.deps.hostId().trim() || 'local'
     const localHostName = this.deps.hostName().trim()
     const originTitle = this.deps.sessionTitle(params.originSessionId)
@@ -666,7 +702,7 @@ export class SessionDispatcher {
       title: originTitle,
       hostId: localHostId,
       ...(localHostName ? { hostName: localHostName } : {}),
-      ...(params.report ? {} : { report: false }),
+      ...(report ? {} : { report: false }),
     }
     const resolvedRepositories =
       params.repositories && params.repositories.length > 0 && params.targetProjectPath !== null
@@ -692,17 +728,29 @@ export class SessionDispatcher {
       ...(params.worktree && params.targetProjectPath !== null
         ? {
             worktree: {
-              base: 'HEAD',
+              base: params.baseBranch ?? 'HEAD',
               ...(resolvedRepositories ? { repositories: resolvedRepositories } : {}),
             },
           }
         : {}),
       from,
-      remoteStartedBy: {
-        hostId: localHostId,
-        ...(localHostName ? { hostName: localHostName } : {}),
-        sessionId: params.originSessionId,
-      },
+      ...(detached
+        ? {}
+        : {
+            remoteStartedBy: {
+              hostId: localHostId,
+              ...(localHostName ? { hostName: localHostName } : {}),
+              sessionId: params.originSessionId,
+            },
+          }),
+    }
+    if (detached) {
+      const created = await this.callBridge<SessionSummary>({
+        kind: 'create_session',
+        hostId: params.targetHost.hostId,
+        params: createParams,
+      })
+      return { summary: created, delegationId: '' }
     }
     const minSummarySeq = this.summarySeq
     this.pendingDispatches++
@@ -1380,6 +1428,11 @@ export class SessionDispatcher {
         }
       }
       await this.handleRemoteSessionSummary(event.hostId, event.summary, seq)
+      this.emitSessionEvent({
+        hostId: event.hostId,
+        sessionId: event.summary.id,
+        kind: 'update',
+      })
       return
     }
     if (event.kind === 'session_removed') {
@@ -1400,12 +1453,22 @@ export class SessionDispatcher {
           'The delegated session was removed on the target host.',
         )
       }
+      this.emitSessionEvent({
+        hostId: event.hostId,
+        sessionId: event.sessionId,
+        kind: 'removed',
+      })
       return
     }
     if (event.kind === 'host_offline') {
       this.remoteTargetsCache = this.remoteTargetsCache.map((target) =>
         target.hostId === event.hostId ? { ...target, online: false, load: null } : target,
       )
+      this.emitSessionEvent({
+        hostId: event.hostId,
+        sessionId: '',
+        kind: 'host_offline',
+      })
       return
     }
     if (event.kind === 'host_online') {
@@ -1414,6 +1477,11 @@ export class SessionDispatcher {
           ? { ...target, online: true, name: event.hostName.trim() || target.name }
           : target,
       )
+      this.emitSessionEvent({
+        hostId: event.hostId,
+        sessionId: '',
+        kind: 'host_online',
+      })
       // Reconcile open dispatches on reconnect, in case one ended while the host was offline.
       const pending = [...this.dispatches.values()].filter(
         (item) => !item.settled && item.targetHostId === event.hostId,
@@ -1456,6 +1524,7 @@ export class SessionDispatcher {
       outcome: 'completed' | 'failed' | 'stopped'
       stopReason: StopReason | null
       errorText: string | null
+      failure: SessionEndedFailure | null
     }[] = []
 
     for (const item of activeGroup) {
@@ -1523,8 +1592,9 @@ export class SessionDispatcher {
               : turnReason === 'limit'
                 ? turnError || sessionError || 'The remote turn reached a plan limit.'
                 : turnError || sessionError || 'The remote turn failed.'
+        const failure = classifyRemoteSessionFailure(summary, hasNewTurn, this.now())
         if (this.commitSettleDispatch(item, 'failed')) {
-          toNotify.push({ item, outcome: 'failed', stopReason: null, errorText })
+          toNotify.push({ item, outcome: 'failed', stopReason: null, errorText, failure })
         }
         continue
       }
@@ -1535,6 +1605,7 @@ export class SessionDispatcher {
             outcome: 'stopped',
             stopReason: 'cancelled',
             errorText: 'The remote turn was stopped.',
+            failure: null,
           })
         }
         continue
@@ -1547,7 +1618,7 @@ export class SessionDispatcher {
             ? turnReason
             : 'end_turn'
         if (this.commitSettleDispatch(item, 'completed')) {
-          toNotify.push({ item, outcome: 'completed', stopReason, errorText: null })
+          toNotify.push({ item, outcome: 'completed', stopReason, errorText: null, failure: null })
         }
       }
     }
@@ -1577,6 +1648,7 @@ export class SessionDispatcher {
           settled.outcome,
           settled.stopReason,
           settled.errorText,
+          { failure: settled.failure },
         )
       }
       return
@@ -1618,7 +1690,7 @@ export class SessionDispatcher {
     outcome: 'completed' | 'failed' | 'stopped',
     stopReason: StopReason | null,
     errorText: string | null,
-    options?: { deliverReport?: boolean },
+    options?: { deliverReport?: boolean; failure?: SessionEndedFailure | null },
   ): Promise<void> {
     let excerpt: string | undefined
     if (outcome === 'completed') {
@@ -1662,6 +1734,7 @@ export class SessionDispatcher {
 
     // 2. Wake the originating agent session with a structured report unless suppressed by stop_session.
     if (options?.deliverReport !== false && item.kind === 'agent' && item.report) {
+      const failure = stopReason === null ? (options?.failure ?? null) : null
       await this.deps
         .deliverRemoteReport({
           originSessionId: item.originSessionId,
@@ -1672,6 +1745,12 @@ export class SessionDispatcher {
           targetAgentName: item.targetAgentName,
           stopReason,
           round: item.round,
+          ...(failure
+            ? {
+                failureReason: failure.reason,
+                ...(failure.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+              }
+            : {}),
         })
         .catch((error: unknown) => {
           this.deps.log(
@@ -1684,7 +1763,9 @@ export class SessionDispatcher {
 
   private syncEventsNeeded(): void {
     const needed =
-      this.pendingDispatches > 0 || [...this.dispatches.values()].some((item) => !item.settled)
+      this.pendingDispatches > 0 ||
+      this.sessionEventListeners.size > 0 ||
+      [...this.dispatches.values()].some((item) => !item.settled)
     if (needed === this.eventsNeeded) return
     this.eventsNeeded = needed
     this.deps.onEventsNeeded?.(needed)

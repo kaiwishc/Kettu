@@ -479,6 +479,9 @@ export function routeOf(method: string, params: unknown): string | null {
     }
     if (typeof fields.project === 'string') return pathHost(fields.project)
   }
+  if (method.startsWith('files.') && typeof fields.projectPath === 'string') {
+    return pathHost(fields.projectPath)
+  }
   if (typeof fields.sessionId === 'string') return sessionHost(fields.sessionId)
   if (method.startsWith('attachments.') && typeof fields.id === 'string') {
     return attachmentHosts.get(fields.id) ?? null
@@ -1142,6 +1145,7 @@ function qualifyProjects(hostId: string, value: unknown): void {
       folders?: unknown
       missingFolders?: unknown
       repositories?: unknown
+      worktreeRepositories?: unknown
       suggestedFolders?: unknown
     } | null
     if (typeof record?.path === 'string' && hostOfPath(record.path) === null) {
@@ -1164,6 +1168,11 @@ function qualifyProjects(hostId: string, value: unknown): void {
           entry.path = onHost(hostId, entry.path)
         }
       }
+    }
+    if (Array.isArray(record?.worktreeRepositories)) {
+      record.worktreeRepositories = record.worktreeRepositories.map((item) =>
+        typeof item === 'string' && hostOfPath(item) === null ? onHost(hostId, item) : item,
+      )
     }
     if (Array.isArray(record?.suggestedFolders)) {
       for (const suggested of record.suggestedFolders) {
