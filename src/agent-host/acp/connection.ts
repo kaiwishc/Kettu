@@ -2146,7 +2146,8 @@ export class AcpConnection implements AgentConnection {
         if (update.availableCommands.some((cmd) => cmd.name.trim().toLowerCase() === 'usage')) {
           this.agyAcpUsageSupported = true
         }
-        const cwd = this.agyOpened.get(this.agyRootOf(sessionId))?.cwd
+        const root = this.agyRootOf(sessionId)
+        const cwd = this.agyOpened.get(root)?.cwd ?? this.hiddenCwds.get(root)
         return mapSessionUpdate(update, ctx, cwd ? this.agySkillNames.get(cwd) : undefined)
       }
       let mappedUpdate = update
@@ -2790,6 +2791,7 @@ export class AcpConnection implements AgentConnection {
     this.agyCommands.get(sessionId)?.dispose()
     this.agyCommands.delete(sessionId)
     this.sessionProcesses.delete(sessionId)
+    this.agyRawCommands.delete(sessionId)
     if (this.agyUsageGuest && this.agyUsageGuest.pid !== null) {
       const stillAlive = [...this.sessionProcesses.values()].some(
         (proc) => proc.pid === this.agyUsageGuest?.pid,
@@ -2850,6 +2852,8 @@ export class AcpConnection implements AgentConnection {
     for (const commands of this.agyCommands.values()) commands.dispose()
     this.agyCommands.clear()
     this.sessionProcesses.clear()
+    this.agySkillNames.clear()
+    this.agyRawCommands.clear()
     this.agyBoundProbed.clear()
     this.agyUsageGuest = null
     this.agyPromptUsageCapture.clear()
@@ -3556,7 +3560,10 @@ export class AcpConnection implements AgentConnection {
     if (options.hidden) {
       this.hiddenCwds.set(response.sessionId, cwd)
       if (!this.hiddenSessions) this.unprompted.add(response.sessionId)
-      if (this.agy) this.agyHidden.add(response.sessionId)
+      if (this.agy) {
+        this.agyHidden.add(response.sessionId)
+        this.scanAgySkills(response.sessionId, cwd)
+      }
     } else {
       this.openedAgy(response.sessionId, cwd, options)
       this.agyMetrics?.onNewSession(response.sessionId)
@@ -3854,31 +3861,46 @@ export class AcpConnection implements AgentConnection {
   private openedAgy(sessionId: string, cwd: string, options: SessionOptions): void {
     if (!this.agy) return
     this.agyOpened.set(sessionId, { cwd, options })
+    this.scanAgySkills(sessionId, cwd)
+  }
+
+  private retagAgyCommands(cwd: string, names: ReadonlySet<string>, onlyRoot?: string): void {
+    if (names.size === 0 || this.isClosed) return
+    for (const [id, raw] of this.agyRawCommands) {
+      if (raw.length === 0) continue
+      const root = this.agyRootOf(id)
+      if (onlyRoot !== undefined && root !== onlyRoot) continue
+      const sessionCwd = this.agyOpened.get(root)?.cwd ?? this.hiddenCwds.get(root)
+      if (sessionCwd !== cwd) continue
+      const target = this.targets.get(id)
+      if (!target) continue
+      target.apply({
+        patches: [{ op: 'session.update', changes: { commands: mapCommands(raw, names) } }],
+        effects: [],
+      })
+    }
+  }
+
+  private scanAgySkills(sessionId: string, cwd: string): void {
+    if (!this.agy) return
     const cached = this.agySkillNames.get(cwd)
     if (cached) {
       this.agySkillNames.delete(cwd)
       this.agySkillNames.set(cwd, cached)
+      this.retagAgyCommands(cwd, cached, sessionId)
       return
     }
-    const home = this.hooks.home ?? os.homedir()
+    const home = this.agyHomeDir() || os.homedir()
     void scanAgySkillsOnDisk(cwd, home)
       .then((entries) => {
+        if (this.isClosed) return
         const names = new Set(entries.map((entry) => entry.name))
         this.agySkillNames.delete(cwd)
         this.agySkillNames.set(cwd, names)
         while (this.agySkillNames.size > 64) {
           this.agySkillNames.delete(this.agySkillNames.keys().next().value!)
         }
-        if (names.size === 0 || this.isClosed) return
-        for (const [id, raw] of this.agyRawCommands) {
-          if (this.agyOpened.get(this.agyRootOf(id))?.cwd !== cwd) continue
-          const target = this.targets.get(id)
-          if (!target) continue
-          target.apply({
-            patches: [{ op: 'session.update', changes: { commands: mapCommands(raw, names) } }],
-            effects: [],
-          })
-        }
+        this.retagAgyCommands(cwd, names)
       })
       .catch(() => {})
   }
@@ -4044,6 +4066,7 @@ export class AcpConnection implements AgentConnection {
       if (options.hidden) {
         this.agyHidden.add(response.sessionId)
         this.agyDirtyHidden.add(response.sessionId)
+        this.scanAgySkills(response.sessionId, cwd)
       } else {
         if (agyStoreDir !== null) this.agyAppDataDirs.set(response.sessionId, agyStoreDir)
         this.openedAgy(response.sessionId, cwd, options)

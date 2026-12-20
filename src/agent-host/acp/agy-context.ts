@@ -293,9 +293,13 @@ async function readHead(file: string): Promise<string | null> {
 export async function scanAgySkillsOnDisk(cwd: string, home: string): Promise<AgySkillEntry[]> {
   const roots = [
     path.join(cwd, '.agents', 'skills'),
+    path.join(cwd, '.agent', 'skills'),
     path.join(cwd, '.gemini', 'skills'),
+    path.join(cwd, '.gemini', 'config', 'skills'),
     path.join(home, '.agents', 'skills'),
+    path.join(home, '.agent', 'skills'),
     path.join(home, '.gemini', 'skills'),
+    path.join(home, '.gemini', 'config', 'skills'),
     path.join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills'),
   ]
   const seen = new Set<string>()

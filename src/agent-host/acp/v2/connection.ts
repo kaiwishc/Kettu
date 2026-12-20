@@ -6,6 +6,7 @@
 // `AgentConnection` contract.
 
 import { randomUUID } from 'node:crypto'
+import os from 'node:os'
 import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import {
@@ -20,6 +21,7 @@ import {
   SessionUpdate,
   StateUpdate,
   type AnyMessage,
+  type AvailableCommand,
   type ClientConnection,
   type InitializeResponse,
   type McpServer as AcpV2McpServer,
@@ -103,6 +105,7 @@ import {
   WAIT_EXIT_META,
   type AgySessionCleaner,
 } from '../agy-clean'
+import { scanAgySkillsOnDisk } from '../agy-context'
 import {
   AGY_FORK_MIN_VERSION,
   acpDeclaresForkAtMessage,
@@ -532,6 +535,12 @@ export class AcpV2Connection implements AgentConnection {
   private readonly agyConfigs = new Map<string, ConfigOption[]>()
   /** Antigravity sessions whose backing `agy acp` subprocess reported an empty/poisoned model table. */
   private readonly agyPoisonedSessions = new Set<string>()
+  /** Working directory of each agy session for disk-based skill tagging. */
+  private readonly agySkillCwds = new Map<string, string>()
+  /** Skill names discovered on disk per agy working directory, to tag skills as stackable. */
+  private readonly agySkillNames = new Map<string, ReadonlySet<string>>()
+  /** Latest raw commands received per agy session, re-mapped once disk skill scan finishes. */
+  private readonly agyRawCommands = new Map<string, readonly AvailableCommand[]>()
   /** Per-session subprocess identity injected by session-router (`sh.kettu/session-process`). */
   private readonly sessionProcesses = new Map<string, ProcessId>()
   /** Watches active agy prompts' acp-server logs for upstream stream timeout/retry events. */
@@ -997,10 +1006,14 @@ export class AcpV2Connection implements AgentConnection {
         run.agyTurnNotice = null
       }
     }
+    if (this.agy && SessionUpdate.isAvailableCommandsUpdate(effectiveUpdate)) {
+      this.agyRawCommands.set(sessionId, effectiveUpdate.availableCommands)
+    }
     const mapped = mapV2SessionUpdate(effectiveUpdate, context, {
       sessionId,
       terminals: this.terminals,
       echoedUserMessages: run.echoedUserMessages,
+      skills: this.agySkillsFor(sessionId),
     })
     if (
       this.agy &&
@@ -1449,6 +1462,8 @@ export class AcpV2Connection implements AgentConnection {
     this.acpMetrics.forget(sessionId)
     this.agyStreamRetry?.forget(sessionId)
     this.sessionProcesses.delete(sessionId)
+    this.agySkillCwds.delete(sessionId)
+    this.agyRawCommands.delete(sessionId)
     this.codebuddyUnsyncedModels.delete(sessionId)
     this.codebuddySyncedModels.delete(sessionId)
     this.codebuddySyncInFlight.delete(sessionId)
@@ -1490,6 +1505,9 @@ export class AcpV2Connection implements AgentConnection {
     this.fullAccessSessions.clear()
     this.modeOptionIds.clear()
     this.sessionProcesses.clear()
+    this.agySkillCwds.clear()
+    this.agySkillNames.clear()
+    this.agyRawCommands.clear()
     this.agyStreamRetry?.stop()
     this.codebuddyUnsyncedModels.clear()
     this.codebuddySyncedModels.clear()
@@ -2110,6 +2128,66 @@ export class AcpV2Connection implements AgentConnection {
     return { additionalDirectories: [...options.additionalDirectories] }
   }
 
+  private agySkillsFor(sessionId: string): ReadonlySet<string> | undefined {
+    if (!this.agy) return undefined
+    const cwd = this.agySkillCwds.get(this.rootOf(sessionId))
+    return cwd ? this.agySkillNames.get(cwd) : undefined
+  }
+
+  private retagAgyCommands(cwd: string, names: ReadonlySet<string>, onlyRoot?: string): void {
+    if (names.size === 0 || this.isClosed) return
+    for (const [id, raw] of this.agyRawCommands) {
+      if (raw.length === 0) continue
+      const root = this.rootOf(id)
+      if (onlyRoot !== undefined && root !== onlyRoot) continue
+      if (this.agySkillCwds.get(root) !== cwd) continue
+      this.applySetupCommands(id, mapV2Commands(raw, names))
+    }
+  }
+
+  /** Discovers disk skills for agy working directories and re-tags buffered commands. */
+  private trackAgySkills(sessionId: string, cwd: string): void {
+    if (!this.agy) return
+    this.agySkillCwds.set(sessionId, cwd)
+    const cached = this.agySkillNames.get(cwd)
+    if (cached) {
+      this.agySkillNames.delete(cwd)
+      this.agySkillNames.set(cwd, cached)
+      this.retagAgyCommands(cwd, cached, sessionId)
+      return
+    }
+    const home = this.agyHomeDir() || os.homedir()
+    void scanAgySkillsOnDisk(cwd, home)
+      .then((entries) => {
+        if (this.isClosed) return
+        const names = new Set(entries.map((entry) => entry.name))
+        this.agySkillNames.delete(cwd)
+        this.agySkillNames.set(cwd, names)
+        while (this.agySkillNames.size > 64) {
+          this.agySkillNames.delete(this.agySkillNames.keys().next().value!)
+        }
+        this.retagAgyCommands(cwd, names)
+      })
+      .catch(() => {})
+  }
+
+  private recordAndApplySetupCommands(
+    sessionId: string,
+    availableCommands: readonly AvailableCommand[] | null | undefined,
+  ): void {
+    if (this.agy) {
+      if (availableCommands && availableCommands.length > 0) {
+        this.agyRawCommands.set(sessionId, availableCommands)
+      } else {
+        this.agyRawCommands.delete(sessionId)
+      }
+    }
+    this.applySetupCommands(
+      sessionId,
+      mapV2Commands(availableCommands, this.agySkillsFor(sessionId)),
+    )
+  }
+
   private applySetupCommands(sessionId: string, commands: SlashCommand[]): void {
     const target = this.targets.get(sessionId)
     if (target) {
@@ -2193,7 +2271,8 @@ export class AcpV2Connection implements AgentConnection {
       if (this.agy) this.agyHidden.add(response.sessionId)
     }
     // In v2, setup responses carry the authoritative `availableCommands` (omitted means none).
-    this.applySetupCommands(response.sessionId, mapV2Commands(response.availableCommands))
+    this.trackAgySkills(response.sessionId, cwd)
+    this.recordAndApplySetupCommands(response.sessionId, response.availableCommands)
     const ensuredConfig = await this.ensureAgyModelForSession(
       response.sessionId,
       this.mapConfig(response.configOptions),
@@ -2256,7 +2335,8 @@ export class AcpV2Connection implements AgentConnection {
       }
     }
     this.recordSessionProcess(sessionId, response._meta)
-    this.applySetupCommands(sessionId, mapV2Commands(response.availableCommands))
+    this.trackAgySkills(sessionId, cwd)
+    this.recordAndApplySetupCommands(sessionId, response.availableCommands)
     const ensuredConfig = await this.ensureAgyModelForSession(
       sessionId,
       this.mapConfig(response.configOptions),
@@ -2294,7 +2374,8 @@ export class AcpV2Connection implements AgentConnection {
       ),
     )
     this.recordSessionProcess(sessionId, response._meta)
-    this.applySetupCommands(sessionId, mapV2Commands(response.availableCommands))
+    this.trackAgySkills(sessionId, cwd)
+    this.recordAndApplySetupCommands(sessionId, response.availableCommands)
     const previousModel = this.agy
       ? agyModelOptionOf(this.knownAgyConfig(sessionId))?.value
       : undefined
@@ -2414,7 +2495,8 @@ export class AcpV2Connection implements AgentConnection {
         this.agyAppDataDirs.set(response.sessionId, agyStoreDir)
       }
     }
-    this.applySetupCommands(response.sessionId, mapV2Commands(response.availableCommands))
+    this.trackAgySkills(response.sessionId, cwd)
+    this.recordAndApplySetupCommands(response.sessionId, response.availableCommands)
     const sourceModel = this.agy
       ? agyModelOptionOf(this.knownAgyConfig(sessionId))?.value
       : undefined
@@ -2535,6 +2617,8 @@ export class AcpV2Connection implements AgentConnection {
     this.acpMetrics.forget(sessionId)
     this.agyStreamRetry?.forget(sessionId)
     this.sessionProcesses.delete(sessionId)
+    this.agySkillCwds.delete(sessionId)
+    this.agyRawCommands.delete(sessionId)
     this.unprompted.delete(sessionId)
     this.agyHidden.delete(sessionId)
     this.fullAccessSessions.delete(sessionId)

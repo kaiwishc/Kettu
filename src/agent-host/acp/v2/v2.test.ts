@@ -3749,4 +3749,184 @@ describe('DualAcpConnection protocol negotiation', () => {
       }
     }
   })
+
+  it('tags agy type=command skills via disk scan across setup backfill, updates, and hooks.env.HOME', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v2-skills-'))
+    try {
+      const cwd = path.join(root, 'repo')
+      const home = path.join(root, 'home')
+      await mkdir(path.join(cwd, '.gemini', 'config', 'skills', 'agy-local'), { recursive: true })
+      await writeFile(
+        path.join(cwd, '.gemini', 'config', 'skills', 'agy-local', 'SKILL.md'),
+        '---\nname: agy-local\ndescription: Agy workspace config skill\n---\nBody',
+      )
+      await mkdir(path.join(home, '.gemini', 'config', 'skills', 'agy-global'), { recursive: true })
+      await writeFile(
+        path.join(home, '.gemini', 'config', 'skills', 'agy-global', 'SKILL.md'),
+        '---\nname: agy-global\ndescription: Agy user config skill\n---\nBody',
+      )
+
+      let clientCtx: { notify: (method: string, params: unknown) => Promise<void> } | null = null
+      const app = v2Agent({ name: 'antigravity' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'antigravity', version: '2.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, (ctx) => {
+          clientCtx = ctx.client
+          return {
+            sessionId: 's-antigravity',
+            availableCommands: [
+              { name: 'agy-local', description: 'local', type: 'command' },
+              { name: 'agy-global', description: 'global', type: 'command' },
+              { name: 'plan', description: 'builtin cmd', type: 'command' },
+            ],
+          }
+        })
+        .onRequest(v2Methods.agent.session.resume, (ctx) => {
+          clientCtx = ctx.client
+          if (ctx.params.sessionId === 's-empty-antigravity') return {}
+          return {
+            availableCommands: [
+              { name: 'agy-global', description: 'global', type: 'command' },
+              { name: 'compact', description: 'builtin cmd', type: 'command' },
+            ],
+          }
+        })
+
+      const { hooks } = makeHooks({ agentId: 'antigravity', env: { HOME: home } })
+      const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+      try {
+        await conn.initialize('2.0.0')
+        const { sessionId } = await conn.newSession(cwd)
+        const { target, context } = makeTarget()
+        conn.register(sessionId, target)
+
+        await vi.waitFor(() => {
+          const actual = Object.fromEntries(
+            context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          )
+          expect(actual).toEqual({ 'agy-local': 'skill', 'agy-global': 'skill', plan: undefined })
+        })
+
+        await clientCtx!.notify(v2Methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: 'available_commands_update',
+            availableCommands: [
+              { name: 'agy-global', description: 'global', type: 'command' },
+              { name: 'compact', description: 'builtin cmd', type: 'command' },
+            ],
+          },
+        })
+        await vi.waitFor(() => {
+          const actual = Object.fromEntries(
+            context().thread.session.commands.map((cmd) => [cmd.name, cmd.kind]),
+          )
+          expect(actual).toEqual({ 'agy-global': 'skill', compact: undefined })
+        })
+
+        const emptyId = 's-empty-antigravity'
+        const emptyTarget = makeTarget()
+        await conn.resumeSession(emptyId, cwd)
+        conn.register(emptyId, emptyTarget.target)
+        expect(emptyTarget.context().thread.session.commands).toEqual([])
+      } finally {
+        conn.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
+
+  it('backfills buffered v2 available_commands_update for agy when resumeSession hits an existing disk cache', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'kettu-v2-skills-cache-'))
+    try {
+      const cwd = path.join(root, 'repo')
+      const home = path.join(root, 'home')
+      await mkdir(path.join(cwd, '.gemini', 'config', 'skills', 'cached-skill'), {
+        recursive: true,
+      })
+      await writeFile(
+        path.join(cwd, '.gemini', 'config', 'skills', 'cached-skill', 'SKILL.md'),
+        '---\nname: cached-skill\ndescription: Cached agy skill\n---\nBody',
+      )
+
+      const app = v2Agent({ name: 'antigravity' })
+        .onRequest(v2Methods.agent.initialize, () => ({
+          protocolVersion: 2,
+          info: { name: 'antigravity', version: '2.0.0' },
+          capabilities: { session: {} },
+        }))
+        .onRequest(v2Methods.agent.session.new, () => ({
+          sessionId: 's-warm',
+          availableCommands: [{ name: 'cached-skill', description: 'skill', type: 'command' }],
+        }))
+        .onRequest(v2Methods.agent.session.resume, async (ctx) => {
+          await ctx.client.notify(v2Methods.client.session.update, {
+            sessionId: ctx.params.sessionId,
+            update: {
+              sessionUpdate: 'available_commands_update',
+              availableCommands: [
+                { name: 'cached-skill', description: 'skill', type: 'command' },
+                { name: 'plan', description: 'cmd', type: 'command' },
+              ],
+            },
+          })
+          return {
+            availableCommands: [
+              { name: 'cached-skill', description: 'skill', type: 'command' },
+              { name: 'plan', description: 'cmd', type: 'command' },
+            ],
+          }
+        })
+
+      const { hooks } = makeHooks({ agentId: 'antigravity', env: { HOME: home } })
+      const conn = AcpV2Connection.connect(inProcessTransport(app), hooks)
+      try {
+        await conn.initialize('2.0.0')
+        const warm = await conn.newSession(cwd)
+        const warmTarget = makeTarget()
+        conn.register(warm.sessionId, warmTarget.target)
+        await vi.waitFor(() => {
+          expect(warmTarget.context().thread.session.commands).toEqual([
+            { name: 'cached-skill', description: 'skill', kind: 'skill' },
+          ])
+        })
+
+        const secondTarget = makeTarget()
+        const appliedSnapshots: unknown[] = []
+        const wrappedTarget: SessionTarget = {
+          ...secondTarget.target,
+          apply: (output) => {
+            for (const patch of output.patches) {
+              if (patch.op === 'session.update' && patch.changes.commands) {
+                appliedSnapshots.push(patch.changes.commands)
+              }
+            }
+            secondTarget.target.apply(output)
+          },
+        }
+        conn.register('s-2', wrappedTarget)
+        await conn.resumeSession('s-2', cwd)
+        expect(appliedSnapshots[0]).toEqual([
+          { name: 'cached-skill', description: 'skill' },
+          { name: 'plan', description: 'cmd' },
+        ])
+        expect(appliedSnapshots[1]).toEqual([
+          { name: 'cached-skill', description: 'skill', kind: 'skill' },
+          { name: 'plan', description: 'cmd' },
+        ])
+        expect(secondTarget.context().thread.session.commands).toEqual([
+          { name: 'cached-skill', description: 'skill', kind: 'skill' },
+          { name: 'plan', description: 'cmd' },
+        ])
+      } finally {
+        conn.close()
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  })
 })
